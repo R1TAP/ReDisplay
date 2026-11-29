@@ -15,7 +15,7 @@
         <div class="brand">
             <img src="../assets/icon.png" width="22" height="22" alt="">
             <span>ReDisplay</span>
-            <span class="version-tag">v1.3.2</span>
+            <span class="version-tag">v1.3.4</span>
         </div>
         <div class="window-controls">
             <button id="btn-tray-min" class="icon-button" data-label="隐藏至托盘">
@@ -117,9 +117,9 @@
                     <section class="page-section">
                         <h2 data-t="连接检查">连接检查</h2>
                         <label class="check-row switch-row input-row" for="switch-input">
-                            <span id="label-input" data-t="平板触控与手写">平板触控与手写</span>
-                            <span id="input-hint" class="check-result" data-t="解锁平板后可操作 Windows">解锁平板后可操作 Windows</span>
-                            <input id="switch-input" type="checkbox" role="switch" aria-labelledby="label-input" aria-describedby="input-hint">
+                            <span id="label-input" data-t="触控支持">触控支持</span>
+                            <span id="input-hint" class="check-result warning" role="status" data-t="请解锁设备以使用触控。" hidden>请解锁设备以使用触控。</span>
+                            <input id="switch-input" type="checkbox" role="switch" aria-labelledby="label-input">
                         </label>
                         <div class="check-row">
                             <span>ADB</span>
@@ -175,7 +175,7 @@
                         </div>
                         <input data-stream-setting id="slider-fps" type="range" min="0" max="4" step="1" value="4" aria-describedby="fps-hint">
                         <div id="fps-ticks" class="range-scale" role="group" data-label="串流帧率"></div>
-                        <p id="fps-hint" class="field-hint"></p>
+                        <p id="fps-hint" class="field-hint" hidden></p>
                         <div class="field-heading" id="device-recommendation" hidden>
                             <p id="device-recommendation-text" class="field-hint" role="status"></p>
                             <button data-stream-setting id="btn-device-recommendation" class="text-button" data-t="应用建议">应用建议</button>
@@ -189,7 +189,6 @@
                         </div>
                         <input data-stream-setting id="slider-bitrate" type="range" min="20" max="100" step="5" value="60" aria-valuetext="60 Mbps">
                         <div id="bitrate-ticks" class="range-scale" role="group" data-label="目标码率"></div>
-                        <p class="field-hint" data-t="实际发送码率可在诊断页查看。">实际发送码率可在诊断页查看。</p>
                     </div>
                     <p id="picture-active-mode" class="field-hint" hidden></p>
                 </section>
@@ -259,25 +258,30 @@
                             <div class="metric">
                                 <div class="metric-label" data-t="接收帧率">接收帧率</div>
                                 <div class="metric-value"><span id="stat-client-rx">—</span><small>FPS</small></div>
-                                <div class="metric-note" id="stat-client-rx-note"></div>
                             </div>
                             <div class="metric">
                                 <div class="metric-label" data-t="解码输出">解码输出</div>
                                 <div class="metric-value"><span id="stat-client-decode">—</span><small>FPS</small></div>
-                                <div class="metric-note" id="stat-client-decode-time"></div>
                             </div>
                             <div class="metric">
                                 <div class="metric-label" data-t="Surface 提交">Surface 提交</div>
                                 <div class="metric-value"><span id="stat-client-surface">—</span><small>FPS</small></div>
-                                <div class="metric-note" id="stat-client-surface-gap"></div>
                             </div>
                         </div>
-                        <dl class="metadata">
-                            <div><dt data-t="解码器">解码器</dt><dd id="stat-client-info" class="truncate">—</dd></div>
+                        <dl class="metadata client-metadata">
                             <div><dt data-t="面板刷新率">面板刷新率</dt><dd id="stat-client-panel" class="data-value">—</dd></div>
-                            <div><dt data-t="会话解码输入丢帧">会话解码输入丢帧</dt><dd id="stat-client-drops" class="data-value">—</dd></div>
-                            <div><dt data-t="解码待输出">解码待输出</dt><dd id="stat-client-pending" class="data-value">—</dd></div>
+                            <div><dt data-t="输入等待 P95">输入等待 P95</dt><dd id="stat-client-input-wait" class="data-value">—</dd></div>
+                            <div><dt data-t="解码驻留 P95">解码驻留 P95</dt><dd id="stat-client-decode-time" class="data-value">—</dd></div>
+                            <div><dt data-t="提交间隔 P95">提交间隔 P95</dt><dd id="stat-client-surface-gap" class="data-value">—</dd></div>
                         </dl>
+                        <details class="diagnostic-details">
+                            <summary data-t="更多接收端指标">更多接收端指标</summary>
+                            <dl class="metadata">
+                                <div><dt data-t="解码器">解码器</dt><dd id="stat-client-info" class="truncate">—</dd></div>
+                                <div><dt data-t="会话解码输入丢帧">会话解码输入丢帧</dt><dd id="stat-client-drops" class="data-value">—</dd></div>
+                                <div><dt data-t="解码待输出">解码待输出</dt><dd id="stat-client-pending" class="data-value">—</dd></div>
+                            </dl>
+                        </details>
                     </section>
                     <div class="diagnostic-tools">
                         <section class="diagnostic-section" aria-labelledby="presentation-heading">
@@ -366,6 +370,10 @@
                         <label class="switch-row" for="switch-autoreconnect">
                             <span><span data-t="自动重连">自动重连</span><small data-t="中断后等待同一设备恢复连接">中断后等待同一设备恢复连接</small></span>
                             <input data-stream-setting id="switch-autoreconnect" type="checkbox" role="switch" checked>
+                        </label>
+                        <label class="switch-row" for="switch-disconnect-virtual-display">
+                            <span><span data-t="停流后断开虚拟显示器">停流后断开虚拟显示器</span><small data-t="从下次串流开始生效，仅断开本次使用的虚拟扩展屏">从下次串流开始生效，仅断开本次使用的虚拟扩展屏</small></span>
+                            <input id="switch-disconnect-virtual-display" type="checkbox" role="switch">
                         </label>
                         <label class="switch-row" for="switch-trace">
                             <span><span data-t="图层呈现与链路追踪">图层呈现与链路追踪</span><small data-t="采样图层呈现与逐帧延迟。默认关闭，开启会增加采样开销。">采样图层呈现与逐帧延迟。默认关闭，开启会增加采样开销。</small></span>

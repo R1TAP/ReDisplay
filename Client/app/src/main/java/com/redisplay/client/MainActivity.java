@@ -2,9 +2,11 @@ package com.redisplay.client;
 
 import android.app.Activity;
 import android.app.KeyguardManager;
+import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.ServiceConnection;
 import android.content.res.Configuration;
 import android.graphics.Color;
@@ -15,6 +17,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.util.Log;
 import android.view.Choreographer;
 import android.view.Display;
@@ -43,19 +46,40 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
     private TextView waitingTitle;
     private TextView statsOverlay;
     private KeyguardManager keyguard;
+    private volatile boolean cachedDeviceLocked;
     private PointerSender gestureSender;
     private boolean remoteGesture, resumed, showingStats;
     private float decodedFps;
     private int bitrateKbps;
+
+    private final BroadcastReceiver lockReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            refreshDeviceLockedCache();
+        }
+    };
+
     private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
         public void onDisplayAdded(int id) {}
         public void onDisplayRemoved(int id) {}
         public void onDisplayChanged(int id) { if (id == Display.DEFAULT_DISPLAY) updateTiming(); }
     };
 
+    private void refreshDeviceLockedCache() {
+        cachedDeviceLocked = keyguard != null && keyguard.isDeviceLocked();
+    }
+
+    private float queryCurrentRefreshRate() {
+        Display display = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                ? getDisplay()
+                : getWindowManager().getDefaultDisplay();
+        if (display == null) return 0f;
+        Display.Mode mode = display.getMode();
+        return mode != null ? mode.getRefreshRate() : display.getRefreshRate();
+    }
+
     private void updateTiming() {
-        Display display = getWindowManager().getDefaultDisplay();
-        float hz = display.getRefreshRate();
+        float hz = queryCurrentRefreshRate();
         decoder.setPanelRefreshRate(hz);
         if (displayTiming != null)
             displayTiming.setEnabled(resumed && hasWindowFocus() && streamFps > 0 && Math.abs(hz - streamFps) <= 0.5f);
@@ -91,6 +115,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
         return text;
     }
 
+    // UI intentionally kept 100% identical to V1.3.3 baseline for controlled-variable performance evaluation.
     private void createStatusViews() {
         FrameLayout backdrop = new FrameLayout(this);
         backdrop.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR,
@@ -158,6 +183,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
     private int streamFps;
     private DisplayTiming displayTiming;
 
+    // Lightweight per-VSync phase and real SF latch lead synchronization (zero allocation).
     @android.annotation.TargetApi(Build.VERSION_CODES.TIRAMISU)
     private static final class DisplayTiming implements Choreographer.VsyncCallback {
         private final Choreographer choreographer = Choreographer.getInstance();
@@ -175,14 +201,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
                 choreographer.postVsyncCallback(this);
             } else {
                 choreographer.removeVsyncCallback(this);
-                decoder.setExpectedPresentationTime(0);
+                decoder.setDisplayTimeline(0, 0);
             }
         }
 
         @Override
         public void onVsync(Choreographer.FrameData frame) {
             if (!enabled) return;
-            decoder.setExpectedPresentationTime(frame.getPreferredFrameTimeline().getExpectedPresentationTimeNanos());
+            Choreographer.FrameTimeline timeline = frame.getPreferredFrameTimeline();
+            decoder.setDisplayTimeline(timeline.getExpectedPresentationTimeNanos(), timeline.getDeadlineNanos());
             choreographer.postVsyncCallback(this);
         }
     }
@@ -199,11 +226,32 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
         }
     };
 
+    private void startSessionFromIntent(Intent intent) {
+        if (intent == null) return;
+        String endpoint = intent.getStringExtra("endpoint");
+        String bootstrap = intent.getStringExtra("bootstrap");
+        intent.removeExtra("bootstrap");
+        if (endpoint == null || bootstrap == null) return;
+        if (server != null) {
+            server.stop();
+            server = null;
+        }
+        server = new NetworkServer(decoder, this, (DisplayManager) getSystemService(DISPLAY_SERVICE),
+                endpoint, bootstrap);
+        server.start();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        startSessionFromIntent(intent);
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        // Keep screen on and show above lockscreen
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true);
@@ -212,17 +260,22 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON);
         }
 
-        // Support cutout to draw behind camera hole
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             WindowManager.LayoutParams lp = getWindow().getAttributes();
             lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
             getWindow().setAttributes(lp);
         }
 
+        PowerManager power = (PowerManager) getSystemService(POWER_SERVICE);
+        if (power != null && power.isSustainedPerformanceModeSupported()) {
+            try {
+                getWindow().setSustainedPerformanceMode(true);
+            } catch (RuntimeException ignored) {}
+        }
+
         decoder = new VideoDecoder();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) displayTiming = new DisplayTiming(decoder);
 
-        // Build UI
         rootLayout = new FrameLayout(this);
         rootLayout.setBackgroundColor(Color.BLACK);
 
@@ -238,6 +291,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
         createStatusViews();
         setContentView(rootLayout);
         keyguard = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
+        refreshDeviceLockedCache();
+        IntentFilter lockFilter = new IntentFilter();
+        lockFilter.addAction(Intent.ACTION_USER_PRESENT);
+        lockFilter.addAction(Intent.ACTION_SCREEN_OFF);
+        lockFilter.addAction(Intent.ACTION_SCREEN_ON);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(lockReceiver, lockFilter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(lockReceiver, lockFilter);
+        }
+
         hideOverlayRunnable = () -> {
             statsOverlay.setVisibility(View.GONE);
             showingStats = false;
@@ -287,12 +351,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
         serviceIntent = new Intent(this, DisplayService.class);
         startForegroundService(serviceIntent);
         serviceBound = bindService(serviceIntent, serviceConn, Context.BIND_AUTO_CREATE);
-        server = new NetworkServer(decoder, this,
-                (DisplayManager) getSystemService(DISPLAY_SERVICE), getIntent().getStringExtra("endpoint"),
-                getIntent().getStringExtra("bootstrap"));
-        getIntent().removeExtra("bootstrap");
-        ((DisplayManager)getSystemService(DISPLAY_SERVICE)).registerDisplayListener(displayListener, handler);
-        server.start();
+        ((DisplayManager) getSystemService(DISPLAY_SERVICE)).registerDisplayListener(displayListener, handler);
+        startSessionFromIntent(getIntent());
     }
 
     private String scaleLabel(DisplaySurfaceView.ScaleMode mode) {
@@ -329,7 +389,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
         Surface surface = surfaceView.getHolder().getSurface();
         if (surface.isValid()) {
             try {
-                surface.setFrameRate(Math.min(streamFps, best.getRefreshRate()), Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+                float target = Math.min(streamFps, best.getRefreshRate());
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    surface.setFrameRate(target, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                            Surface.CHANGE_FRAME_RATE_ALWAYS);
+                } else {
+                    surface.setFrameRate(target, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+                }
             } catch (RuntimeException e) {
                 Log.w(TAG, "Display refresh hint unavailable", e);
             }
@@ -362,6 +428,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
             applyFullscreenImmersive();
+            refreshDeviceLockedCache();
         } else cancelInput();
         if (decoder != null) updateTiming();
     }
@@ -370,9 +437,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
     protected void onResume() {
         super.onResume();
         resumed = true;
-        updateTiming();
+        refreshDeviceLockedCache();
         applyFullscreenImmersive();
         applyStreamRefreshRate();
+        updateTiming();
     }
 
     @Override
@@ -389,6 +457,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
         cancelInput();
         applyFullscreenImmersive();
         applyStreamRefreshRate();
+        updateTiming();
     }
 
     private void toggleStatsOverlay() {
@@ -419,6 +488,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
         Log.i(TAG, "Surface created, attaching to decoder");
         applyStreamRefreshRate();
         decoder.setSurface(holder.getSurface());
+        updateTiming();
     }
 
     @Override
@@ -431,6 +501,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
         Log.i(TAG, "Surface destroyed, detaching from decoder");
         cancelInput();
         decoder.setSurface(null);
+    }
+
+    @Override
+    public boolean isDeviceLockedCached() {
+        return cachedDeviceLocked;
     }
 
     @Override
@@ -489,8 +564,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
         handler.post(() -> {
             if (destroyed) return;
             streamFps = fps;
-            updateTiming();
             applyStreamRefreshRate();
+            updateTiming();
             surfaceView.setVideoSize(width, height);
             if (height > width) {
                 setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT);
@@ -513,7 +588,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
     @Override
     protected void onDestroy() {
         destroyed = true;
-        ((DisplayManager)getSystemService(DISPLAY_SERVICE)).unregisterDisplayListener(displayListener);
+        try { unregisterReceiver(lockReceiver); } catch (IllegalArgumentException ignored) {}
+        ((DisplayManager) getSystemService(DISPLAY_SERVICE)).unregisterDisplayListener(displayListener);
         if (displayTiming != null) displayTiming.setEnabled(false);
         handler.removeCallbacksAndMessages(null);
         if (server != null) server.stop();

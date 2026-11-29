@@ -112,7 +112,7 @@ static void PrintVirtualModes(const DisplayInfo& display) {
 }
 
 static void PrintDisplays() {
-    const auto displays = DisplayManager::EnumerateDisplays();
+    const auto displays = DisplayManager::EnumerateDisplays(true);
     std::cout << "{\"type\":\"displays\",\"displays\":[";
     for (size_t i = 0; i < displays.size(); ++i) {
         const auto& display = displays[i];
@@ -125,6 +125,8 @@ static void PrintDisplays() {
                   << ",\"fps\":" << display.fps
                   << ",\"isPrimary\":" << (display.isPrimary ? "true" : "false")
                   << ",\"isVirtual\":" << (display.isVirtual ? "true" : "false");
+        std::cout << ",\"selectionKey\":\"" << EscapeJson(WStringToUtf8(display.managedId)) << "\""
+                  << ",\"connected\":" << (display.hMonitor ? "true" : "false");
         PrintVirtualModes(display);
         std::cout << '}';
     }
@@ -159,6 +161,7 @@ struct Settings {
     std::string profile = "balanced";
     bool gui = false;
     bool reconnect = true;
+    bool disconnectVirtualDisplay = false;
     bool trace = false;
     bool input = false;
 };
@@ -192,6 +195,7 @@ static bool LoadSettings(int argc, char* argv[], Settings& config) {
         if (arg == "--gui") continue;
         if (arg == "--input") { config.input = true; continue; }
         if (arg == "--trace") { config.trace = true; continue; }
+        if (arg == "--disconnect-virtual-display") { config.disconnectVirtualDisplay = true; continue; }
         if (arg == "--no-reconnect") { config.reconnect = false; continue; }
         if (i <= 3 && !arg.starts_with("--")) {
             int& field = (i == 1) ? config.display : (i == 2) ? config.fps : config.bitrate;
@@ -245,16 +249,54 @@ struct DisplayModeRestore {
     }
 };
 
-static DisplayInfo ConfigureDisplay(const Settings& config, DisplayModeRestore& restore) {
+
+struct VirtualDisplaySession {
+    std::wstring device;
+    bool gui;
+
+    void Disconnect() const {
+        if (device.empty()) return;
+        const auto result = DisplayManager::SetVirtualDisplayConnected(device, false);
+        if (result != ERROR_SUCCESS && result != ERROR_NOT_SUPPORTED) {
+            const auto message = "Could not disconnect the virtual display (" + std::to_string(result) + ")";
+            std::cerr << "[Display] " << message << '\n';
+            ReportState(gui, "mode_warning", message);
+        }
+    }
+};
+
+static DisplayInfo ConfigureDisplay(const Settings& config, DisplayModeRestore& restore, VirtualDisplaySession& session) {
     DisplayInfo display{};
-    if (config.displayName.empty()) {
+    if (config.displayName.empty() && config.display >= 0) {
         display = DisplayManager::PickTargetDisplay(config.display, config.width, config.height);
     } else {
-        for (const auto& candidate : DisplayManager::EnumerateDisplays()) {
-            if (WStringToUtf8(candidate.deviceName) == config.displayName) {
+        for (const auto& candidate : DisplayManager::EnumerateDisplays(true)) {
+            if (config.displayName.empty() ? candidate.isVirtual :
+                config.displayName == WStringToUtf8(candidate.deviceName) ||
+                config.displayName == WStringToUtf8(candidate.managedId)) {
                 display = candidate;
                 break;
             }
+        }
+        if (config.displayName.empty() && !display.hMonitor && display.managedId.empty()) {
+            display = DisplayManager::PickTargetDisplay(-1, config.width, config.height);
+        }
+    }
+    if (!display.hMonitor && !display.managedId.empty()) {
+        const auto result = DisplayManager::SetVirtualDisplayConnected(display.managedId, true);
+        if (result != ERROR_SUCCESS) {
+            ReportState(config.gui, "mode_warning", "Could not connect the virtual display (" + std::to_string(result) + ")");
+            return {};
+        }
+        session.device = display.managedId;
+        for (int attempt = 0; attempt < 20 && g_running && !display.hMonitor; ++attempt) {
+            for (const auto& candidate : DisplayManager::EnumerateDisplays()) {
+                if (candidate.managedId == session.device) {
+                    display = candidate;
+                    break;
+                }
+            }
+            if (!display.hMonitor) std::this_thread::sleep_for(50ms);
         }
     }
     if (!display.hMonitor || !display.isVirtual) return display;
@@ -326,12 +368,12 @@ struct StreamSocket {
     ~StreamSocket() { if (value != INVALID_SOCKET) closesocket(value); }
 };
 
-static SOCKET ConnectToClient(int port, SessionKey& key) {
+static SOCKET ConnectToClient(int port, SessionKey& key, int maxAttempts = 15) {
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_port = htons(static_cast<u_short>(port));
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    for (int attempt = 0; g_running && attempt < 15; ++attempt) {
+    for (int attempt = 0; g_running && attempt < maxAttempts; ++attempt) {
         StreamSocket sock{ socket(AF_INET, SOCK_STREAM, IPPROTO_TCP) };
         if (sock.value == INVALID_SOCKET) return INVALID_SOCKET;
 
@@ -353,6 +395,10 @@ static SOCKET ConnectToClient(int port, SessionKey& key) {
 }
 
 class ClientControl {
+    static constexpr unsigned PointerRecordBytes = 10;
+    // Matches Android PointerSender.MAX_BATCH_RECORDS.
+    static constexpr unsigned MaxPointerBatchBytes = 32 * PointerRecordBytes;
+
 public:
     ClientControl(bool gui, PointerInput& input, bool enabled)
         : m_gui(gui), m_input(input), m_inputEnabled(enabled) {}
@@ -377,11 +423,14 @@ public:
             if (m_read == m_payloadSize) {
                 if (m_packet.packet_type == PACKET_TYPE_POINTER) {
                     if (m_inputEnabled && Network64(m_packet.timestamp_us) == m_inputGeneration) {
-                        if (!m_input.Apply(reinterpret_cast<const unsigned char*>(m_payload.data()))) {
-                            std::cerr << "[Input] Target changed or pointer delivery failed (" << GetLastError() << ")\n";
-                            return false;
+                        for (unsigned offset = 0; offset < m_payloadSize; offset += PointerRecordBytes) {
+                            const auto* record = reinterpret_cast<const unsigned char*>(m_payload.data() + offset);
+                            if (!m_input.Apply(record)) {
+                                std::cerr << "[Input] Target changed or pointer delivery failed (" << GetLastError() << ")\n";
+                                return false;
+                            }
+                            ++inputEvents;
                         }
-                        ++inputEvents;
                     }
                 } else if (m_gui) ReportPayload();
                 m_read = m_payloadSize = 0;
@@ -405,7 +454,8 @@ public:
             requestIdr = true;
             return true;
         case PACKET_TYPE_POINTER:
-            if (!m_ready || size != 10) return false;
+            if (!m_ready || size == 0 || size > MaxPointerBatchBytes || size % PointerRecordBytes != 0)
+                return false;
             m_payloadSize = size;
             return true;
         case PACKET_TYPE_INPUT_MODE:
@@ -496,6 +546,7 @@ private:
 
 struct EncodeStats {
     uint64_t frames = 0;
+    uint64_t keyframes = 0;
     uint64_t microseconds = 0;
     uint64_t captureToEncodeUs = 0;
     uint64_t bytes = 0;
@@ -524,7 +575,7 @@ static uint64_t ProcessCpuUs() {
     return (ticks(kernel) + ticks(user)) / 10;
 }
 
-static void Stream(AdbManager& adb, const AdbDevice& android, Settings& config) {
+static void Stream(AdbManager& adb, const AdbDevice& android, Settings& config, VirtualDisplaySession& virtualDisplay) {
     if (config.gui) {
         std::cout << "{\"type\":\"device_selected\",\"serial\":\"" << EscapeJson(android.serial)
                   << "\",\"model\":\"" << EscapeJson(android.model) << "\"}" << std::endl;
@@ -539,13 +590,16 @@ static void Stream(AdbManager& adb, const AdbDevice& android, Settings& config) 
     }
     if (!g_running) return;
     ReportState(config.gui, "launching_app", "Launching ReDisplay on " + android.model);
-    if (!adb.LaunchClientApp(android.serial, session.endpoint, session.BootstrapKey()) || !g_running) {
+    const bool warmLaunch = adb.LaunchClientApp(android.serial, session.endpoint, session.BootstrapKey());
+    if (!g_running) return;
+    if (!warmLaunch && !adb.LaunchClientApp(android.serial, session.endpoint, session.BootstrapKey(), true)) {
         ReportState(config.gui, "error", "ReDisplay could not start on Android");
         return;
     }
 
+    if (!g_running) return;
     DisplayModeRestore restore;
-    const auto display = ConfigureDisplay(config, restore);
+    const auto display = ConfigureDisplay(config, restore, virtualDisplay);
     if (!display.hMonitor) {
         ReportState(config.gui, "error", "The selected display is unavailable");
         return;
@@ -559,7 +613,11 @@ static void Stream(AdbManager& adb, const AdbDevice& android, Settings& config) 
         return;
     }
 
-    StreamSocket sock{ ConnectToClient(forward.port, session) };
+    StreamSocket sock{ ConnectToClient(forward.port, session, warmLaunch ? 8 : 15) };
+    if (sock.value == INVALID_SOCKET && warmLaunch && g_running &&
+        adb.LaunchClientApp(android.serial, session.endpoint, session.BootstrapKey(), true)) {
+        sock.value = ConnectToClient(forward.port, session);
+    }
     if (sock.value == INVALID_SOCKET) {
         ReportState(config.gui, "error", "Could not connect to the Android receiver");
         return;
@@ -579,7 +637,7 @@ static void Stream(AdbManager& adb, const AdbDevice& android, Settings& config) 
     unsigned consecutiveEncodeFailures = 0;
     std::atomic<bool> encodeHealthy{ true };
     ScreenCapture capture;
-    if (!capture.Initialize(device.get(), display.hMonitor, fps, [&](ID3D11Texture2D* texture, steady_clock::time_point capturedAt) {
+    const auto encodeFrame = [&](ID3D11Texture2D* texture, steady_clock::time_point capturedAt) {
         if (!sender.alive || !g_running || !encodeHealthy) return;
         const auto start = steady_clock::now();
         const auto startUs = ClockUs(start);
@@ -608,6 +666,7 @@ static void Stream(AdbManager& adb, const AdbDevice& android, Settings& config) 
             std::lock_guard lock(statsMutex);
             const uint64_t duration = duration_cast<microseconds>(packet.encodedAt - start).count();
             const size_t index = encodeStats.frames++ % encodeStats.durations.size();
+            if (keyframe) ++encodeStats.keyframes;
             encodeStats.durations[index] = duration;
             if (previousEncodeStart) {
                 encodeStats.intervals[encodeStats.gaps++ % encodeStats.intervals.size()] = startUs - previousEncodeStart;
@@ -626,7 +685,22 @@ static void Stream(AdbManager& adb, const AdbDevice& android, Settings& config) 
         packet.header.timestamp_us = Network64(previousFrameId);
         packet.header.payload_size = htonl(static_cast<uint32_t>(packet.payload.size()));
         needIdr = !sender.Push(std::move(packet));
-    })) {
+    };
+    bool captureReady = capture.Initialize(device.get(), display.hMonitor, fps, encodeFrame);
+    // The desktop path can be active before WGC can open its monitor after a topology change.
+    for (int retry = 0; !captureReady && !display.managedId.empty() && g_running && retry < 4; ++retry) {
+        capture.Stop();
+        std::this_thread::sleep_for(125ms);
+        if (!g_running) break;
+        const auto displays = DisplayManager::EnumerateDisplays();
+        const auto monitor = std::find_if(displays.begin(), displays.end(), [&](const auto& candidate) {
+            return candidate.managedId == display.managedId;
+        });
+        if (monitor != displays.end() && monitor->hMonitor) {
+            captureReady = capture.Initialize(device.get(), monitor->hMonitor, fps, encodeFrame);
+        }
+    }
+    if (!captureReady) {
         ReportState(config.gui, "error", "Screen capture initialization failed");
         return;
     }
@@ -648,6 +722,8 @@ static void Stream(AdbManager& adb, const AdbDevice& android, Settings& config) 
         ReportState(config.gui, "error", "Screen capture could not start");
         return;
     }
+
+    if (!display.isPrimary && !display.managedId.empty()) virtualDisplay.device = display.managedId;
 
     if (config.gui) {
         std::cout << "{\"type\":\"state\",\"status\":\"streaming\",\"display\":" << display.index
@@ -725,6 +801,7 @@ static void Stream(AdbManager& adb, const AdbDevice& android, Settings& config) 
                       << ",\"encodeGapP95Ms\":" << PercentileMs(encoded.intervals, gaps, 95)
                       << ",\"inputEvents\":" << control.inputEvents << ",\"encodeFailures\":" << encoded.failures
                       << ",\"encodeSamples\":" << encoded.frames
+                      << ",\"keyframes\":" << encoded.keyframes
                       << ",\"captureToEncodeAvgMs\":" << AverageMs(encoded.captureToEncodeUs, encoded.frames)
                       << ",\"hostCpuPercent\":" << cpuPercent
                       << ",\"encodeFrameAvgBytes\":" << (encoded.frames ? encoded.bytes / encoded.frames : 0)
@@ -781,7 +858,7 @@ int main(int argc, char* argv[]) {
             std::cout << (DisplayManager::IsVddDriverInstalled() ? "true" : "false") << std::endl;
             return 0;
         }
-        if (arg == "--version") { std::cout << "ReDisplay Host 1.3.1\n"; return 0; }
+        if (arg == "--version") { std::cout << "ReDisplay Host 1.3.4\n"; return 0; }
         if (arg == "--gui") config.gui = true;
     }
     if (!LoadSettings(argc, argv, config)) {
@@ -825,6 +902,7 @@ int main(int argc, char* argv[]) {
         }).detach();
     }
 
+    VirtualDisplaySession virtualDisplay{ {}, config.gui };
     while (g_running) {
         auto devices = adb.GetDevices();
         if (!g_running) break;
@@ -834,7 +912,7 @@ int main(int argc, char* argv[]) {
         if (selected != devices.end() || (config.serial.empty() && !devices.empty())) {
             const auto& device = selected != devices.end() ? *selected : devices.front();
             config.serial = device.serial;
-            Stream(adb, device, config);
+            Stream(adb, device, config, virtualDisplay);
         } else {
             ReportState(config.gui, "waiting_device", config.serial.empty() ?
                         "Waiting for an authorized Android device" : "Waiting for the selected Android device");
@@ -843,6 +921,7 @@ int main(int argc, char* argv[]) {
         for (int i = 0; i < 10 && g_running; ++i) std::this_thread::sleep_for(100ms);
     }
 
+    if (config.disconnectVirtualDisplay) virtualDisplay.Disconnect();
     winrt::uninit_apartment();
     WSACleanup();
     ReportState(config.gui, "stopped", "ReDisplay Host stopped");

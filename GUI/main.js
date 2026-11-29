@@ -35,7 +35,8 @@ let currentConfig = {
     width: 1920,
     height: 1080,
     bufferMode: 'lowlatency',
-    orientation: 'landscape'
+    orientation: 'landscape',
+    autoResolution: true
 };
 let latestStats = { fps: 0, mbps: 0, encodeMs: 0, dropped: 0, frames: 0 };
 let streamStatus = 'idle'; // 'idle', 'connecting', 'streaming'
@@ -261,7 +262,7 @@ function updateTrayMenu() {
                 label: width + ' × ' + height + ' · ' + t(height > width ? '竖屏' : '横屏'),
                 type: 'radio',
                 checked: currentConfig.width === width && currentConfig.height === height,
-                click: () => sendTrayConfigChange({ width, height, orientation: height > width ? 'portrait' : 'landscape' })
+                click: () => sendTrayConfigChange({ width, height, autoResolution: false, orientation: height > width ? 'portrait' : 'landscape' })
             }))
         },
         { type: 'separator' },
@@ -375,6 +376,23 @@ async function installClientApk(serial) {
         }
         return { success: false, error: detail };
     }
+}
+
+async function readDeviceOrientation(serial) {
+    try {
+        const { stdout } = await runAdb(serial, ['shell',
+            "dumpsys window displays | grep -E 'Display: mDisplayId=|[[:space:]]cur='"], 2500);
+        const mainDisplay = stdout.split(/\r?\n(?=\s*Display: mDisplayId=)/)
+            .find(block => /^\s*Display: mDisplayId=0\b/.test(block));
+        // cur is the logical display size after Android applies sensor rotation and the rotation lock.
+        const size = mainDisplay?.match(/\bcur=(\d+)x(\d+)\b/);
+        if (size && Number(size[1]) !== Number(size[2])) {
+            return Number(size[1]) > Number(size[2]) ? 'landscape' : 'portrait';
+        }
+    } catch {
+        // An unavailable device orientation leaves the landscape default in place.
+    }
+    return 'landscape';
 }
 
 async function detectDeviceSpecs(serial) {
@@ -685,6 +703,16 @@ async function startHostProcess(config, resume = false) {
         }
     }
 
+    if (config.autoResolution === true && Number.isInteger(config.width) && Number.isInteger(config.height)) {
+        const orientation = await readDeviceOrientation(serial);
+        if (id !== requestId || quitRequested) return { success: false, cancelled: true };
+        const wide = Math.max(config.width, config.height);
+        const narrow = Math.min(config.width, config.height);
+        config = { ...config, orientation,
+            width: orientation === 'portrait' ? narrow : wide,
+            height: orientation === 'portrait' ? wide : narrow };
+    }
+
     const args = ['--gui', '--serial', serial, '--display', String(config.display ?? -1)];
     if (config.displayName) args.push('--display-name', config.displayName);
     for (const [key, flag] of Object.entries({ fps: 'fps', bitrate: 'bitrate', width: 'width', height: 'height',
@@ -693,6 +721,7 @@ async function startHostProcess(config, resume = false) {
     }
     if (config.autoReconnect === false) args.push('--no-reconnect');
     if (config.trace === true) args.push('--trace');
+    if (config.disconnectVirtualDisplay === true) args.push('--disconnect-virtual-display');
     if (config.input === true) args.push('--input');
     activeStreamSerial = serial;
     activeStreamDeviceName = '';

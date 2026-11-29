@@ -1,26 +1,27 @@
 package com.redisplay.client;
 
 import android.hardware.display.DisplayManager;
+import android.net.LocalServerSocket;
+import android.net.LocalSocket;
 import android.os.Build;
+import android.os.Process;
 import android.os.SystemClock;
+import android.system.Os;
+import android.system.OsConstants;
+import android.util.Log;
 import android.view.Display;
 
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
-import android.util.Log;
 
 import java.io.BufferedInputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
-import java.io.EOFException;
 import java.io.IOException;
-import android.net.LocalServerSocket;
-import android.net.LocalSocket;
-import android.system.Os;
-import android.system.OsConstants;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Locale;
 
@@ -42,6 +43,8 @@ public class NetworkServer implements Runnable {
     private static final int TRACE_V1 = 0x1302;
     private static final int MAX_CONTROL_BYTES = 4096;
     private static final int MAX_VIDEO_BYTES = 4 * 1024 * 1024;
+    private static final int RING_SLOTS = 6;
+    private static final int INITIAL_SLOT_BYTES = 256 * 1024;
 
     public interface StatusListener {
         void onConnected(boolean inputEnabled);
@@ -49,6 +52,7 @@ public class NetworkServer implements Runnable {
         void onDisconnected();
         void onResolutionChanged(int width, int height, int fps);
         void onStatsUpdate(float fps, int bitrateKbps);
+        boolean isDeviceLockedCached();
     }
 
     private final VideoDecoder decoder;
@@ -63,7 +67,8 @@ public class NetworkServer implements Runnable {
     private LocalSocket clientSocket;
     private Thread serverThread;
 
-    public NetworkServer(VideoDecoder decoder, StatusListener listener, DisplayManager displays, String endpoint, String bootstrap) {
+    public NetworkServer(VideoDecoder decoder, StatusListener listener, DisplayManager displays,
+                         String endpoint, String bootstrap) {
         this.decoder = decoder;
         this.listener = listener;
         this.displays = displays;
@@ -91,9 +96,164 @@ public class NetworkServer implements Runnable {
         if (serverThread != null) serverThread.interrupt();
     }
 
+    // Pre-allocated frame ring decouples socket draining from MediaCodec decode input waits.
+    private static final class FrameSlot {
+        byte[] data = new byte[INITIAL_SLOT_BYTES];
+        int length;
+        long presentationUs;
+        boolean keyFrame;
+        long traceId;
+
+        void ensureCapacity(int needed) {
+            if (data.length < needed) {
+                int next = Math.min(MAX_VIDEO_BYTES, Math.max(needed, data.length * 2));
+                data = new byte[next];
+            }
+        }
+    }
+
+    private static final class DecodeRing {
+        private final FrameSlot[] pool = new FrameSlot[RING_SLOTS];
+        private final ArrayDeque<FrameSlot> free = new ArrayDeque<>(RING_SLOTS);
+        private final ArrayDeque<FrameSlot> ready = new ArrayDeque<>(RING_SLOTS);
+        private boolean closed;
+        private long ringDrops;
+        private boolean waitingForIdr;
+
+        DecodeRing() {
+            for (int i = 0; i < RING_SLOTS; i++) {
+                pool[i] = new FrameSlot();
+                free.addLast(pool[i]);
+            }
+        }
+
+        synchronized FrameSlot acquireForRead() {
+            if (closed) return null;
+            if (!free.isEmpty()) return free.removeFirst();
+            // Discard the compressed backlog and resume only at a fresh reference frame.
+            ringDrops += ready.size();
+            while (!ready.isEmpty()) free.addLast(ready.removeFirst());
+            waitingForIdr = true;
+            return free.removeFirst();
+        }
+
+        synchronized boolean publish(FrameSlot slot) {
+            if (closed) {
+                free.addLast(slot);
+                return false;
+            }
+            if (waitingForIdr && !slot.keyFrame) {
+                ringDrops++;
+                free.addLast(slot);
+                return false;
+            }
+            waitingForIdr = false;
+            ready.addLast(slot);
+            notifyAll();
+            return true;
+        }
+
+        synchronized FrameSlot takeNext() throws InterruptedException {
+            while (!closed && ready.isEmpty()) wait();
+            if (closed) return null;
+            return ready.removeFirst();
+        }
+
+        synchronized void recycle(FrameSlot slot) {
+            free.addLast(slot);
+        }
+
+        synchronized long takeRingDrops() {
+            long drops = ringDrops;
+            ringDrops = 0;
+            return drops;
+        }
+
+        synchronized void close() {
+            closed = true;
+            while (!ready.isEmpty()) free.addLast(ready.removeFirst());
+            notifyAll();
+        }
+    }
+
+    // Single non-blocking uplink writer eliminates synchronized(out) contention on the NetServer loop.
+    private static final class UplinkWriter implements Runnable, PointerSender.BatchSink {
+        private final DataOutputStream out;
+        private final Runnable onFailure;
+        private final ArrayDeque<byte[]> queue = new ArrayDeque<>(64);
+        private boolean closed;
+
+        UplinkWriter(DataOutputStream out, Runnable onFailure) {
+            this.out = out;
+            this.onFailure = onFailure;
+        }
+
+        void sendPacket(int type, int flags, long timestampUs, byte[] payload, int length) {
+            if (length > MAX_CONTROL_BYTES) return;
+            byte[] packet = new byte[20 + length];
+            ByteBuffer buf = ByteBuffer.wrap(packet);
+            buf.putInt(MAGIC).put((byte) type).put((byte) flags).putShort((short) 0)
+                    .putLong(timestampUs).putInt(length);
+            if (length > 0 && payload != null) buf.put(payload, 0, length);
+            synchronized (this) {
+                if (closed) return;
+                if (queue.size() >= 128) {
+                    if (type == POINTER) return;
+                    queue.pollFirst();
+                }
+                queue.addLast(packet);
+                notifyAll();
+            }
+        }
+
+        private long lastIdrRequestMs = -100;
+
+        synchronized void requestIdr() {
+            long now = SystemClock.elapsedRealtime();
+            if (now - lastIdrRequestMs < 100) return;
+            lastIdrRequestMs = now;
+            sendControl(REQUEST_IDR, 0, null);
+        }
+
+        void sendControl(int type, long timestampUs, JSONObject json) {
+            byte[] bytes = json == null ? null : json.toString().getBytes(StandardCharsets.UTF_8);
+            sendPacket(type, 0, timestampUs, bytes, bytes == null ? 0 : bytes.length);
+        }
+
+        @Override
+        public void enqueuePointer(long generation, byte[] payload, int length) {
+            sendPacket(POINTER, 0, generation, payload, length);
+        }
+
+        synchronized void close() {
+            closed = true;
+            queue.clear();
+            notifyAll();
+        }
+
+        @Override
+        public void run() {
+            try {
+                while (true) {
+                    byte[] packet;
+                    synchronized (this) {
+                        while (!closed && queue.isEmpty()) wait();
+                        if (closed) return;
+                        packet = queue.removeFirst();
+                    }
+                    out.write(packet);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (IOException e) {
+                onFailure.run();
+            }
+        }
+    }
+
     @Override
     public void run() {
-        byte[] payload = new byte[MAX_VIDEO_BYTES];
+        Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY);
         try {
             LocalServerSocket listenerSocket = new LocalServerSocket(endpoint);
             try {
@@ -110,13 +270,14 @@ public class NetworkServer implements Runnable {
                             if (!running) return;
                             clientSocket = socket;
                         }
+                        try { socket.setReceiveBufferSize(1024 * 1024); } catch (IOException ignored) {}
                         socket.setSoTimeout(4500);
                         lastPacketMs = SystemClock.elapsedRealtime();
                         Thread watchdog = new Thread(() -> {
                             try {
                                 while (!Thread.interrupted()) {
                                     Thread.sleep(500);
-                                    if (SystemClock.elapsedRealtime() - lastPacketMs > 5000) {
+                                    if (SystemClock.elapsedRealtime() - lastPacketMs > 5500) {
                                         closePeer(socket);
                                         return;
                                     }
@@ -124,7 +285,7 @@ public class NetworkServer implements Runnable {
                             } catch (InterruptedException ignored) {}
                         }, "ReDisplay-Keepalive");
                         watchdog.start();
-                        try { handleClient(socket, payload); }
+                        try { handleClient(socket); }
                         finally { watchdog.interrupt(); }
                     } catch (IOException e) {
                         if (running) Log.i(TAG, "Connection ended: " + e.getMessage());
@@ -161,26 +322,33 @@ public class NetworkServer implements Runnable {
         }
     }
 
-    private void handleClient(LocalSocket socket, byte[] payload) throws IOException {
-        DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream(), 64 * 1024));
+    private void handleClient(LocalSocket socket) throws IOException {
+        DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream(), 256 * 1024));
         DataOutputStream out = new DataOutputStream(socket.getOutputStream());
         SessionAuth.verify(in, out, bootstrap);
         ReceivedVideo received = new ReceivedVideo();
+        DecodeRing decodeRing = new DecodeRing();
+        UplinkWriter uplink = new UplinkWriter(out, () -> closePeer(socket));
         boolean configured = false;
         boolean trace = false;
-        long lastIdrRequest = -100;
         long lastPresentationUs = 0;
         Thread reporter = null;
         Thread inputWriter = null;
+        Thread uplinkThread = null;
+        Thread decodeThread = null;
+        byte[] headerBuf = new byte[20];
+        ByteBuffer headerView = ByteBuffer.wrap(headerBuf);
 
         try {
             while (running) {
-                if (in.readInt() != MAGIC) throw new IOException("Invalid packet magic");
-                int type = in.readUnsignedByte();
-                int flags = in.readUnsignedByte();
-                int reserved = in.readUnsignedShort();
-                long timestampUs = in.readLong();
-                int size = in.readInt();
+                in.readFully(headerBuf, 0, 20);
+                headerView.position(0);
+                if (headerView.getInt() != MAGIC) throw new IOException("Invalid packet magic");
+                int type = headerView.get() & 0xff;
+                int flags = headerView.get() & 0xff;
+                int reserved = headerView.getShort() & 0xffff;
+                long timestampUs = headerView.getLong();
+                int size = headerView.getInt();
 
                 if (type == CONFIG && size == 12 && !configured) {
                     int w = in.readInt();
@@ -199,44 +367,66 @@ public class NetworkServer implements Runnable {
                         Thread.currentThread().interrupt();
                         throw new IOException("Interrupted while waiting for decoder", e);
                     }
-                    if ((flags & ~1) != 0 || (reserved != TRACE_V1 && reserved != TELEMETRY_V1))
+                    if ((flags & ~1) != 0 || (reserved != TRACE_V1 && reserved != TELEMETRY_V1)) {
                         throw new IOException("Unsupported session configuration");
-                    sendControl(out, READY, 0, null);
+                    }
+                    try { socket.setSoTimeout(0); } catch (IOException ignored) {}
+
+                    uplinkThread = new Thread(uplink, "ReDisplay-Uplink");
+                    uplinkThread.start();
+                    uplink.sendControl(READY, 0, null);
+
+                    decodeThread = new Thread(() -> {
+                        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY);
+                        try {
+                            while (running) {
+                                FrameSlot slot = decodeRing.takeNext();
+                                if (slot == null) break;
+                                boolean ok = decoder.decode(slot.data, slot.length, slot.presentationUs, slot.keyFrame, slot.traceId);
+                                decodeRing.recycle(slot);
+                                if (!ok) uplink.requestIdr();
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }, "ReDisplay-DecodeInput");
+                    decodeThread.start();
+
                     boolean inputEnabled = (flags & 1) != 0;
-                    pointers = new PointerSender(out, () -> closePeer(socket), inputEnabled);
+                    pointers = new PointerSender(uplink, inputEnabled);
                     inputWriter = new Thread(pointers, "ReDisplay-Pointer");
                     inputWriter.start();
                     listener.onConnected(inputEnabled);
                     trace = reserved == TRACE_V1;
                     final int telemetry = reserved;
-                    reporter = new Thread(() -> report(socket, out, received, telemetry), "ReDisplay-Telemetry");
+                    reporter = new Thread(() -> report(uplink, received, decodeRing, telemetry), "ReDisplay-Telemetry");
                     reporter.start();
-                } else if (type == VIDEO && configured && size > 0 && size <= payload.length) {
-                    in.readFully(payload, 0, size);
+                } else if (type == VIDEO && configured && size > 0 && size <= MAX_VIDEO_BYTES) {
+                    FrameSlot slot = decodeRing.acquireForRead();
+                    if (slot == null) throw new IOException("Decode ring closed");
+                    slot.ensureCapacity(size);
+                    in.readFully(slot.data, 0, size);
                     received.add(size);
                     long presentationUs = Math.max(lastPresentationUs + 1, System.nanoTime() / 1000);
                     lastPresentationUs = presentationUs;
-                    if (!decoder.decode(payload, size, presentationUs, (flags & 1) != 0, trace ? timestampUs : 0)) {
-                        long now = SystemClock.elapsedRealtime();
-                        if (now - lastIdrRequest >= 100) {
-                            sendControl(out, REQUEST_IDR, 0, null);
-                            lastIdrRequest = now;
-                        }
-                    }
+                    slot.length = size;
+                    slot.presentationUs = presentationUs;
+                    slot.keyFrame = (flags & 1) != 0;
+                    slot.traceId = trace ? timestampUs : 0;
+                    if (!decodeRing.publish(slot)) uplink.requestIdr();
                 } else if (configured && type == INPUT_MODE && size == 0 && flags <= 1 && timestampUs > 0) {
-                    pointers.setMode(flags == 1, timestampUs);
-                    sendBytes(out, INPUT_MODE, flags, timestampUs, new byte[0]);
+                    PointerSender sender = pointers;
+                    if (sender != null) sender.setMode(flags == 1, timestampUs);
+                    uplink.sendPacket(INPUT_MODE, flags, timestampUs, null, 0);
                     listener.onInputModeChanged(flags == 1);
                 } else if (configured && type == PING && size == 0) {
                     if (trace) {
                         long receiveUs = System.nanoTime() / 1000;
-                        synchronized (out) {
-                            byte[] times = ByteBuffer.allocate(16).putLong(receiveUs)
-                                    .putLong(System.nanoTime() / 1000).array();
-                            sendBytes(out, PONG, timestampUs, times);
-                        }
+                        byte[] times = ByteBuffer.allocate(16).putLong(receiveUs)
+                                .putLong(System.nanoTime() / 1000).array();
+                        uplink.sendPacket(PONG, 0, timestampUs, times, times.length);
                     } else {
-                        sendControl(out, PONG, timestampUs, null);
+                        uplink.sendControl(PONG, timestampUs, null);
                     }
                 } else {
                     throw new IOException("Invalid packet type/size: " + type + "/" + size);
@@ -247,9 +437,20 @@ public class NetworkServer implements Runnable {
             PointerSender sender = pointers;
             pointers = null;
             if (sender != null) sender.close();
+            decodeRing.close();
+            uplink.close();
             closePeer(socket);
+            if (decodeThread != null) {
+                decodeThread.interrupt();
+                try { decodeThread.join(1000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            }
             if (inputWriter != null) {
-                try { inputWriter.join(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                inputWriter.interrupt();
+                try { inputWriter.join(1000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            }
+            if (uplinkThread != null) {
+                uplinkThread.interrupt();
+                try { uplinkThread.join(1000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
             }
             if (configured) {
                 decoder.endStream();
@@ -257,19 +458,19 @@ public class NetworkServer implements Runnable {
             }
             if (reporter != null) {
                 reporter.interrupt();
-                try { socket.close(); } catch (IOException ignored) {}
-                try { reporter.join(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                try { reporter.join(1000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
             }
         }
     }
 
-    private void report(LocalSocket socket, DataOutputStream out, ReceivedVideo received, int telemetryVersion) {
+    private void report(UplinkWriter uplink, ReceivedVideo received, DecodeRing decodeRing, int telemetryVersion) {
         boolean trace = telemetryVersion == TRACE_V1;
         boolean telemetry = trace || telemetryVersion == TELEMETRY_V1;
         long lastTime = SystemClock.elapsedRealtime();
         long lastReceived = 0, lastBytes = 0, lastDecoded = 0, lastSubmitted = 0;
+        long cumulativeRingDrops = 0;
         try {
-            if (telemetry) sendControl(out, CLIENT_INFO, 0, describeDevice());
+            if (telemetry) uplink.sendControl(CLIENT_INFO, 0, describeDevice());
             while (running && !Thread.currentThread().isInterrupted()) {
                 Thread.sleep(1000);
                 long now = SystemClock.elapsedRealtime();
@@ -277,6 +478,7 @@ public class NetworkServer implements Runnable {
                 double seconds = windowMs / 1000.0;
                 long[] tcp = received.snapshot();
                 VideoDecoder.Stats decoderStats = decoder.takeStats();
+                cumulativeRingDrops += decodeRing.takeRingDrops();
                 double rxFps = (tcp[0] - lastReceived) / seconds;
                 double decodedFps = (decoderStats.decoded - lastDecoded) / seconds;
                 double submittedFps = (decoderStats.submitted - lastSubmitted) / seconds;
@@ -285,8 +487,8 @@ public class NetworkServer implements Runnable {
                 JSONObject surface = timing(decoderStats.surfaceGapsUs);
                 Log.i(TAG, String.format(Locale.US,
                         "[Android] TCP %.1f FPS | Decoder %.1f FPS | %.1f Mbps | Decode drops %d | Decode P95 %.2f ms | Surface submit gap P95 %.2f ms",
-                        rxFps, decodedFps, mbps, decoderStats.inputDrops, decode.optDouble("p95Ms", 0),
-                        surface.optDouble("p95Ms", 0)));
+                        rxFps, decodedFps, mbps, decoderStats.inputDrops + cumulativeRingDrops,
+                        decode.optDouble("p95Ms", 0), surface.optDouble("p95Ms", 0)));
                 listener.onStatsUpdate((float) decodedFps, (int) (mbps * 1000));
 
                 if (telemetry) {
@@ -294,16 +496,19 @@ public class NetworkServer implements Runnable {
                             .put("windowMs", windowMs).put("receivedFrames", tcp[0]).put("receivedBytes", tcp[1])
                             .put("receivedFps", rxFps).put("decodedFps", decodedFps).put("surfaceFps", submittedFps)
                             .put("decodedFrames", decoderStats.decoded).put("surfaceFrames", decoderStats.submitted)
-                            .put("inputDrops", decoderStats.inputDrops).put("abandonedFrames", decoderStats.abandoned)
+                            .put("inputDrops", decoderStats.inputDrops + cumulativeRingDrops)
+                            .put("abandonedFrames", decoderStats.abandoned)
                             .put("pendingFrames", decoderStats.pending).put("pendingPeak", decoderStats.pendingPeak)
                             .put("decode", decode).put("surfaceGap", surface)
-                            .put("inputWait", timing(decoderStats.inputWait)).put("codecResidence", timing(decoderStats.residence));
+                            .put("inputWait", timing(decoderStats.inputWait))
+                            .put("codecResidence", timing(decoderStats.residence))
+                            .put("deviceLocked", listener.isDeviceLockedCached());
                     Display.Mode mode = displayMode();
                     if (mode != null) {
                         stats.put("displayHz", mode.getRefreshRate());
                     }
-                    sendControl(out, CLIENT_STATS, 0, stats);
-                    if (trace) sendTrace(out, decoder.takeTrace());
+                    uplink.sendControl(CLIENT_STATS, 0, stats);
+                    if (trace) sendTrace(uplink, decoder.takeTrace());
                 }
                 lastTime = now;
                 lastReceived = tcp[0];
@@ -315,8 +520,6 @@ public class NetworkServer implements Runnable {
             Thread.currentThread().interrupt();
         } catch (JSONException e) {
             Log.w(TAG, "Telemetry data unavailable", e);
-        } catch (IOException e) {
-            try { socket.close(); } catch (IOException ignored) {}
         }
     }
 
@@ -352,41 +555,23 @@ public class NetworkServer implements Runnable {
         for (long us : samples) totalUs += us;
         return new JSONObject().put("samples", samples.length)
                 .put("avgMs", totalUs / (1000.0 * samples.length))
-                .put("p50Ms", percentileMs(samples, 50)).put("p95Ms", percentileMs(samples, 95))
-                .put("p99Ms", percentileMs(samples, 99));
+                .put("p50Ms", samples[(samples.length * 50 - 1) / 100] / 1000.0)
+                .put("p95Ms", samples[(samples.length * 95 - 1) / 100] / 1000.0)
+                .put("p99Ms", samples[(samples.length * 99 - 1) / 100] / 1000.0);
     }
 
-    private static double percentileMs(long[] sorted, int percentile) {
-        return sorted[(sorted.length * percentile - 1) / 100] / 1000.0;
-    }
-
-    private void sendTrace(DataOutputStream out, long[][] frames) throws IOException {
-        int maxFrames = MAX_CONTROL_BYTES / 32;
-        for (int start = 0; start < frames.length; start += maxFrames) {
-            int count = Math.min(maxFrames, frames.length - start);
+    private static void sendTrace(UplinkWriter uplink, long[][] samples) {
+        if (samples.length == 0) return;
+        final int maxPerPacket = MAX_CONTROL_BYTES / 32;
+        for (int offset = 0; offset < samples.length; offset += maxPerPacket) {
+            int count = Math.min(maxPerPacket, samples.length - offset);
             ByteBuffer payload = ByteBuffer.allocate(count * 32);
-            for (int i = start; i < start + count; i++) {
-                for (long time : frames[i]) payload.putLong(time);
+            for (int i = 0; i < count; i++) {
+                long[] sample = samples[offset + i];
+                payload.putLong(sample[0]).putLong(sample[1]).putLong(sample[2]).putLong(sample[3]);
             }
-            sendBytes(out, CLIENT_TRACE, 0, payload.array());
-        }
-    }
-
-    private void sendControl(DataOutputStream out, int type, long timestampUs, JSONObject json) throws IOException {
-        sendBytes(out, type, timestampUs, json == null ? new byte[0] : json.toString().getBytes(StandardCharsets.UTF_8));
-    }
-
-    static void sendBytes(DataOutputStream out, int type, long timestampUs, byte[] payload) throws IOException {
-        sendBytes(out, type, 0, timestampUs, payload);
-    }
-
-    private static void sendBytes(DataOutputStream out, int type, int flags, long timestampUs, byte[] payload) throws IOException {
-        if (payload.length > MAX_CONTROL_BYTES) throw new IOException("Control message too large");
-        ByteBuffer message = ByteBuffer.allocate(20 + payload.length);
-        message.putInt(MAGIC).put((byte) type).put((byte) flags).putShort((short) 0)
-                .putLong(timestampUs).putInt(payload.length).put(payload);
-        synchronized (out) {
-            out.write(message.array());
+            byte[] bytes = payload.array();
+            uplink.sendPacket(CLIENT_TRACE, 0, 0, bytes, bytes.length);
         }
     }
 }

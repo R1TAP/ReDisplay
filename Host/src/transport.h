@@ -67,14 +67,19 @@ inline bool SendPacket(SOCKET socket, const PacketHeader& header, const void* pa
 class AsyncNetworkSender {
 public:
     AsyncNetworkSender(SOCKET socket, size_t queueLimit, bool trace = false)
-        : m_socket(socket), m_queueLimit(queueLimit), m_trace(trace) {}
+        : m_socket(socket), m_queueLimit(queueLimit), m_trace(trace) {
+        m_payloadPool.reserve(8);
+    }
     ~AsyncNetworkSender() { Stop(); }
 
     void Start() { m_worker = std::thread([this] { Run(); }); }
 
     std::vector<uint8_t> TakePayloadBuffer() {
         std::lock_guard lock(m_mutex);
-        return std::move(m_recycledPayload);
+        if (m_payloadPool.empty()) return {};
+        auto buffer = std::move(m_payloadPool.back());
+        m_payloadPool.pop_back();
+        return buffer;
     }
 
     // After any reference frame is discarded, the next queued picture must be an IDR.
@@ -82,8 +87,10 @@ public:
         std::lock_guard lock(m_mutex);
         if (m_queue.size() == m_queueLimit) {
             m_dropped += m_queue.size();
+            for (auto& queued : m_queue) RecycleLocked(std::move(queued.payload));
             m_queue.clear();
             if (!(packet.header.flags & FLAG_KEYFRAME)) {
+                RecycleLocked(std::move(packet.payload));
                 ++m_dropped;
                 return false;
             }
@@ -128,6 +135,13 @@ public:
     std::atomic<bool> alive{ true };
 
 private:
+    void RecycleLocked(std::vector<uint8_t>&& payload) {
+        if (payload.capacity() > 0 && payload.capacity() <= MAX_VIDEO_BYTES && m_payloadPool.size() < 8) {
+            payload.clear();
+            m_payloadPool.push_back(std::move(payload));
+        }
+    }
+
     void Run() {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         using namespace std::chrono;
@@ -173,7 +187,7 @@ private:
             if (m_trace && m_stats.trace.size() < 1024) {
                 m_stats.trace.push_back({Network64(packet.header.timestamp_us), ClockUs(packet.encodedAt), ClockUs(end)});
             }
-            m_recycledPayload.swap(packet.payload);
+            RecycleLocked(std::move(packet.payload));
         }
     }
 
@@ -184,7 +198,7 @@ private:
     std::condition_variable m_ready;
     std::deque<EncodedPacket> m_queue;
     std::optional<PacketHeader> m_inputMode;
-    std::vector<uint8_t> m_recycledPayload;
+    std::vector<std::vector<uint8_t>> m_payloadPool;
     NetworkStats m_stats;
     uint64_t m_dropped = 0;
     bool m_stopping = false;

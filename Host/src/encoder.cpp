@@ -72,13 +72,21 @@ bool NvEncoderD3D11::Initialize(ID3D11Device* pDevice, int width, int height, in
     NV_ENC_CONFIG encConfig;
     CopyMemory(&encConfig, &presetConfig.presetCfg, sizeof(NV_ENC_CONFIG));
 
-    encConfig.gopLength = m_fps; // 1 second GOP
-    encConfig.frameIntervalP = 1; // 0 B-frames
-    encConfig.encodeCodecConfig.h264Config.idrPeriod = m_fps;
-    encConfig.encodeCodecConfig.h264Config.repeatSPSPPS = 1; // Repeat SPS/PPS for robustness
-    encConfig.encodeCodecConfig.h264Config.outputAUD = 0;
+    // Over lossless local USB/ADB TCP, use infinite GOP + 1-frame DPB + VUI bitstream restriction
+    // so hardware decoders emit every frame immediately with zero reorder delay and zero 1 Hz IDR spikes.
+    encConfig.gopLength = NVENC_INFINITE_GOPLENGTH;
+    encConfig.frameIntervalP = 1; // 0 B-frames (required for infinite GOP)
+    auto& h264 = encConfig.encodeCodecConfig.h264Config;
+    h264.idrPeriod = NVENC_INFINITE_GOPLENGTH;
+    h264.repeatSPSPPS = 1;
+    h264.outputAUD = 0;
+    h264.maxNumRefFrames = 1;
+    h264.enableFillerDataInsertion = 0;
+    h264.outputBufferingPeriodSEI = 0;
+    h264.outputPictureTimingSEI = 0;
+    h264.h264VUIParameters.bitstreamRestrictionFlag = 1;
 
-    // CBR single-pass ultra low latency rate control (disable multi-pass to avoid doubling encode time)
+    // CBR single-pass ultra low latency rate control
     encConfig.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
     encConfig.rcParams.multiPass = NV_ENC_MULTI_PASS_DISABLED;
     encConfig.rcParams.enableLookahead = 0;
@@ -88,6 +96,7 @@ bool NvEncoderD3D11::Initialize(ID3D11Device* pDevice, int width, int height, in
     encConfig.rcParams.averageBitRate = (uint32_t)m_bitrateMbps * 1000 * 1000;
     encConfig.rcParams.maxBitRate = (uint32_t)m_bitrateMbps * 1000 * 1000;
     encConfig.rcParams.vbvBufferSize = (uint32_t)m_bitrateMbps * 1000 * 1000 / m_fps * m_vbvFrames;
+    encConfig.rcParams.vbvInitialDelay = encConfig.rcParams.vbvBufferSize;
     encConfig.rcParams.zeroReorderDelay = 1;
 
     NV_ENC_INITIALIZE_PARAMS initParams = { 0 };
@@ -108,7 +117,7 @@ bool NvEncoderD3D11::Initialize(ID3D11Device* pDevice, int width, int height, in
 
     std::cout << "[Stage 3 NVENC Param] frameRateNum=" << initParams.frameRateNum
               << ", frameRateDen=" << initParams.frameRateDen
-              << ", gopLength=" << encConfig.gopLength
+              << ", gopLength=INF, maxRef=1"
               << ", resolution=" << initParams.encodeWidth << "x" << initParams.encodeHeight
               << ", bitrate=" << (encConfig.rcParams.averageBitRate / 1000000) << " Mbps" << std::endl;
 
@@ -147,6 +156,7 @@ bool NvEncoderD3D11::SetBitrate(int mbps) {
     auto next = m_config;
     next.rcParams.averageBitRate = next.rcParams.maxBitRate = mbps * 1000000u;
     next.rcParams.vbvBufferSize = next.rcParams.averageBitRate / m_fps * m_vbvFrames;
+    next.rcParams.vbvInitialDelay = next.rcParams.vbvBufferSize;
     NV_ENC_RECONFIGURE_PARAMS params{};
     params.version = NV_ENC_RECONFIGURE_PARAMS_VER;
     params.reInitEncodeParams = m_init;
@@ -166,8 +176,8 @@ bool NvEncoderD3D11::EncodeFrame(ID3D11Texture2D* pTexture, bool forceIdr, std::
     if (it != m_registeredResources.end()) {
         regPtr = it->second.resource;
     } else {
-        // The capture pool normally reuses three textures. Limit retained COM references.
-        if (m_registeredResources.size() >= 8) {
+        // The capture pool reuses up to five textures. Limit retained COM references.
+        if (m_registeredResources.size() >= 12) {
             auto old = m_registeredResources.begin();
             if (m_nvList.nvEncUnregisterResource(m_hEncoder, old->second.resource) != NV_ENC_SUCCESS) return false;
             m_registeredResources.erase(old);

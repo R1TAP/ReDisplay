@@ -10,7 +10,7 @@ param(
 $ErrorActionPreference = 'Stop'
 if (!$AndroidSdk) { $AndroidSdk = $env:ANDROID_SDK_ROOT }
 if (!$AndroidSdk) { throw 'Set ANDROID_HOME or pass -AndroidSdk.' }
-if (!$Jdk) { throw 'Set JAVA_HOME or pass -Jdk. Use JDK 17 for Build Tools 34.' }
+if (!$Jdk) { throw 'Set JAVA_HOME or pass -Jdk. Use JDK 17/21 for Build Tools 34.' }
 $AndroidSdk = (Resolve-Path -LiteralPath $AndroidSdk).Path
 $Jdk = (Resolve-Path -LiteralPath $Jdk).Path
 $tools = Join-Path $AndroidSdk 'build-tools\34.0.0'
@@ -35,8 +35,8 @@ Push-Location $work
 try {
     Invoke-Tool "$tools\aapt2.exe" @('compile', '--dir', "$source\res", '-o', 'res.zip')
     Invoke-Tool "$tools\aapt2.exe" @('link', '-I', $androidJar, '--manifest', "$source\AndroidManifest.xml",
-        '--rename-manifest-package', 'com.redisplay.client.v120demo', '--version-code', '1030100',
-        '--version-name', '1.3.1', '--java', 'generated', '--custom-package', 'com.redisplay.client', '-o', 'resources.apk', 'res.zip')
+        '--rename-manifest-package', 'com.redisplay.client.v120demo', '--version-code', '1030400',
+        '--version-name', '1.3.4', '--java', 'generated', '--custom-package', 'com.redisplay.client', '-o', 'resources.apk', 'res.zip')
     $sources = @(Get-ChildItem "$source\java" -Filter '*.java' -Recurse | Where-Object Name -ne 'R.java' | ForEach-Object FullName)
     $sources += (Join-Path $work 'generated\com\redisplay\client\R.java')
     if (!$Javac) { $Javac = "$Jdk\bin\javac.exe" }
@@ -44,7 +44,7 @@ try {
         '-classpath', $androidJar, '-d', $classes) + $sources)
     Invoke-Tool "$Jdk\bin\jar.exe" @('cf', 'client.jar', '-C', $classes, '.')
     Invoke-Tool "$Jdk\bin\java.exe" @('-cp', "$tools\lib\d8.jar", 'com.android.tools.r8.D8',
-        '--lib', $androidJar, '--min-api', '26', '--output', $work, 'client.jar')
+        '--release', '--lib', $androidJar, '--min-api', '26', '--output', $work, 'client.jar')
     Invoke-Tool "$tools\aapt.exe" @('add', 'resources.apk', 'classes.dex')
     Invoke-Tool "$tools\zipalign.exe" @('-f', '4', 'resources.apk', 'aligned.apk')
 

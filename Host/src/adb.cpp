@@ -156,7 +156,6 @@ std::vector<AdbDevice> AdbManager::GetDevices() {
     return devices;
 }
 
-
 static bool IsValidSerial(const std::string& serial) {
     return !serial.empty() &&
            serial.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:-[]%") == std::string::npos;
@@ -189,13 +188,16 @@ void AdbManager::RemovePortForward(const std::string& serial, int hostPort) {
     ExecuteCommand("-s " + serial + " forward --remove tcp:" + std::to_string(hostPort), output);
 }
 
-bool AdbManager::LaunchClientApp(const std::string& serial, const std::string& endpoint, const std::string& key) {
+bool AdbManager::LaunchClientApp(const std::string& serial, const std::string& endpoint, const std::string& key, bool forceStop) {
     if (!IsValidSerial(serial)) return false;
     const std::string prefix = "-s " + serial + " shell ";
     std::string output;
     ExecuteCommand(prefix + "input keyevent KEYCODE_WAKEUP", output);
     output.clear();
-    if (ExecuteCommand(prefix + "am start -S -W -n com.redisplay.client.v120demo/com.redisplay.client.MainActivity --es endpoint " + endpoint + " --es bootstrap " + key, output) &&
+    // Prefer warm launch (no -S) so Android retains ART JIT/HAL warmth via onNewIntent();
+    // fall back to -S only on cold recovery.
+    const std::string flags = forceStop ? "am start -S -W -n " : "am start -W -n ";
+    if (ExecuteCommand(prefix + flags + "com.redisplay.client.v120demo/com.redisplay.client.MainActivity --es endpoint " + endpoint + " --es bootstrap " + key, output) &&
         output.find("Status: ok") != std::string::npos) return true;
     std::cerr << "[ADB] Android launch failed" << '\n';
     return false;

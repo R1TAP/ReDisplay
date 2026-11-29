@@ -15,6 +15,6 @@
     <string name="notification_channel">ReDisplay connection</string>
     <string name="notification_description">Status of the wired display connection</string>
     <string name="notification_title">ReDisplay wired display</string>
-    <string name="unlock">Unlock the tablet to use touch control.</string>
+    <string name="unlock">Unlock the device to use touch control.</string>
     <string name="waiting_detail">Connect USB and start streaming in ReDisplay on your PC.</string>
 </resources>

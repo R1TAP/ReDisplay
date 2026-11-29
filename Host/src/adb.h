@@ -19,7 +19,7 @@ public:
     std::vector<AdbDevice> GetDevices();
     int SetupPortForward(const std::string& serial, int hostPort, const std::string& endpoint);
     void RemovePortForward(const std::string& serial, int hostPort);
-    bool LaunchClientApp(const std::string& serial, const std::string& endpoint, const std::string& key);
+    bool LaunchClientApp(const std::string& serial, const std::string& endpoint, const std::string& key, bool forceStop = false);
 
 private:
     std::wstring m_adbPath;

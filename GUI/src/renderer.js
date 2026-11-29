@@ -6,12 +6,13 @@
     const swatches = [...document.querySelectorAll('[data-palette]')];
     const labels = new Map();
     const optionLabels = new WeakMap();
-    const preferences = { language: 'zh-CN', theme: 'system', palette: 'lavender' };
+    const preferences = { language: 'zh-CN', theme: 'system', palette: 'lavender', disconnectVirtualDisplay: false };
     try {
         const saved = JSON.parse(localStorage.getItem('preferences') || '{}');
         if (['zh-CN', 'en'].includes(saved?.language)) preferences.language = saved.language;
         if (['system', 'light', 'dark'].includes(saved?.theme)) preferences.theme = saved.theme;
         if (swatches.some(button => button.dataset.palette === saved?.palette)) preferences.palette = saved.palette;
+        preferences.disconnectVirtualDisplay = saved?.disconnectVirtualDisplay === true;
     } catch {
         // Use defaults if saved preferences cannot be read.
     }
@@ -423,8 +424,12 @@
         }
     });
 
+    function displayKey(display) {
+        return display.selectionKey || display.name;
+    }
+
     function selectedDisplay() {
-        return displays.find(display => display.name === controls.display.value);
+        return displays.find(display => displayKey(display) === controls.display.value);
     }
 
     function captureSource() {
@@ -447,7 +452,8 @@
 
     function renderDisplay() {
         const display = captureSource();
-        if (display) showText('val-display', '{label} · {width} × {height} · {fps} Hz', { label: () => displayLabel(display), ...display });
+        if (display?.connected === false) showText('val-display', '虚拟显示器已断开，启动串流时连接。');
+        else if (display) showText('val-display', '{label} · {width} × {height} · {fps} Hz', { label: () => displayLabel(display), ...display });
         else showText('val-display', '等待 Windows 显示器。');
         renderResolutionChoices(display);
         renderRefreshRates(display);
@@ -466,9 +472,11 @@
             controls.display.replaceChildren(
                 controls.display.firstElementChild,
                 optionWithLabel(() => t('自动选择 · 优先虚拟显示器'), ''),
-                ...displays.map(display => optionWithLabel(() => `${displayLabel(display)} · ${display.width} × ${display.height}`, display.name))
+                ...displays.map(display => optionWithLabel(() =>
+                    display.connected === false ? displayLabel(display) + ' · ' + t('已断开') :
+                        displayLabel(display) + ' · ' + display.width + ' × ' + display.height, displayKey(display)))
             );
-            if (displays.some(display => display.name === previous)) controls.display.value = previous;
+            if (displays.some(display => displayKey(display) === previous)) controls.display.value = previous;
             renderDisplay();
             renderDriverAction();
             const adapter = displays.find(d => !d.isVirtual && d.adapter?.includes('NVIDIA'))?.adapter;
@@ -519,11 +527,6 @@
             const result = await api.manageDriver(driverInfo?.started ? 'update' : 'install', serial);
             await loadDisplays();
             if (!result.success) throw new Error(result.error);
-            if (result.native && controls.device.value === serial && captureSource()?.isVirtual) {
-                setResolution(result.native.width, result.native.height);
-                renderDisplay();
-                settingsChanged();
-            }
             showText(feedback.id, result.native ? '已添加 {width} × {height} 的横竖屏模式。' : '已安装通用虚拟显示模式。', result.native);
         } catch (error) {
             feedback.classList.add('warning');
@@ -549,9 +552,16 @@
 
     function renderResolutionChoices(display) {
         const native = deviceSpecs.get(controls.device.value);
-        const sizes = display?.isVirtual && display.modes?.length ? display.modes : standardSizes;
+        const sizes = display?.isVirtual && display.modes?.length ? [...display.modes] : [...standardSizes];
+        const wide = Math.max(native?.width || 0, native?.height || 0);
+        const narrow = Math.min(native?.width || 0, native?.height || 0);
+        if (wide && narrow && display?.connected === false && !display.modes?.length) {
+            sizes.push({ width: wide, height: narrow }, { width: narrow, height: wide });
+        }
+        sizes.sort((a, b) => Number(a.height > a.width) - Number(b.height > b.width) ||
+            a.width - b.width || a.height - b.height);
         const entries = new Map(sizes.map(mode => [mode.width + 'x' + mode.height, mode]));
-        const nativeKey = native && native.width + 'x' + native.height;
+        const nativeKey = wide + 'x' + narrow;
         const currentKey = settings.width + 'x' + settings.height;
         let selected = currentKey;
         if (!serviceActive && (!resolutionChosen || (display?.isVirtual && !entries.has(currentKey)))) {
@@ -571,9 +581,17 @@
             const group = groups.get(resolutionGroup(width, height, native));
             group.append(optionWithLabel(() => width + ' × ' + height + ' · ' + t(height > width ? '竖屏' : '横屏'), value));
         }
-        controls.resolution.replaceChildren(controls.resolution.firstElementChild, ...[...groups.values()].filter(group => group.childElementCount));
-        controls.resolution.value = selected;
-        showText('val-resolution-ratio', settings.height > settings.width ? '竖屏' : '横屏');
+        const populatedGroups = [...groups.values()].filter(group => group.childElementCount);
+        for (const group of populatedGroups) {
+            const heading = document.createElement('legend');
+            heading.dataset.t = group.dataset.group;
+            heading.textContent = group.label;
+            group.prepend(heading);
+        }
+        controls.resolution.replaceChildren(controls.resolution.firstElementChild,
+            optionWithLabel(() => t('自动 · 跟随设备方向'), 'auto'), ...populatedGroups);
+        controls.resolution.value = resolutionChosen ? selected : 'auto';
+        showText('val-resolution-ratio', !resolutionChosen ? '自动' : settings.height > settings.width ? '竖屏' : '横屏');
     }
 
     function setResolution(width, height) {
@@ -584,8 +602,11 @@
     }
 
     controls.resolution.addEventListener('change', () => {
-        const [width, height] = controls.resolution.value.split('x').map(Number);
-        setResolution(width, height);
+        if (controls.resolution.value === 'auto') resolutionChosen = false;
+        else {
+            const [width, height] = controls.resolution.value.split('x').map(Number);
+            setResolution(width, height);
+        }
         renderDisplay();
         settingsChanged();
     });
@@ -593,9 +614,10 @@
     function renderRefreshRates(display) {
         const displayRates = display?.modes?.filter(mode => mode.width === settings.width && mode.height === settings.height)
             .map(mode => mode.fps) || [];
+        $('fps-hint').hidden = display?.isVirtual === true;
         if (display?.isVirtual) {
             rates = [...new Set([...virtualRates, ...displayRates])].sort((a, b) => a - b);
-            showText('fps-hint', 'Windows 会选择可用的显示模式。实际发送和面板呈现帧率以硬件为准。');
+            showText('fps-hint', '');
         } else if (display) {
             const cap = Math.min(240, display.fps);
             rates = commonRates.filter(rate => rate < cap).concat(cap);
@@ -754,6 +776,7 @@
         if (config.input !== undefined) controls.input.checked = config.input;
         if (config.trace !== undefined) controls.trace.checked = config.trace;
         if (config.width && config.height) setResolution(config.width, config.height);
+        if (config.autoResolution !== undefined) resolutionChosen = !config.autoResolution;
         settings.profile = config.profile || settings.profile;
         settings.bitrate = config.bitrate ?? settings.bitrate;
         if (config.fps !== undefined) manualFps = true;
@@ -811,15 +834,18 @@
             serial: controls.device.value,
             display: display?.index ?? null,
             displayName: controls.display.value,
+            autoResolution: !resolutionChosen,
             orientation: settings.height > settings.width ? 'portrait' : 'landscape',
             autoReconnect: controls.reconnect.checked,
+            disconnectVirtualDisplay: preferences.disconnectVirtualDisplay,
             input: controls.input.checked,
             trace: controls.trace.checked
         };
     }
 
     function notifyTrayConfig() {
-        const resolutions = [...controls.resolution.options].map(option => option.value.split('x').map(Number));
+        const resolutions = [...controls.resolution.options].filter(option => option.value !== 'auto')
+            .map(option => option.value.split('x').map(Number));
         api.notifyConfigChanged({ ...streamConfig(), resolutions });
     }
 
@@ -831,13 +857,13 @@
 
     function bitrateOnly(draft) {
         return activeMode && savedConfig && draft.bitrate !== savedConfig.bitrate &&
-            Object.keys(draft).every(key => key === 'display' || key === 'bitrate' || key === 'input' || draft[key] === savedConfig[key]);
+            Object.keys(draft).every(key => key === 'display' || key === 'disconnectVirtualDisplay' || key === 'bitrate' || key === 'input' || draft[key] === savedConfig[key]);
     }
 
     function renderPendingSettings() {
         const draft = streamConfig();
         const pending = serviceActive && !stopping && !applying && !preview && savedConfig &&
-            Object.keys(draft).some(key => key !== 'display' && key !== 'input' && draft[key] !== savedConfig[key]);
+            Object.keys(draft).some(key => key !== 'display' && key !== 'disconnectVirtualDisplay' && key !== 'input' && draft[key] !== savedConfig[key]);
         $('draft-banner').hidden = !pending;
         $('btn-apply-settings').disabled = inputChangePending;
         controls.input.disabled = inputChangePending || applying || Boolean(preview) || stopping ||
@@ -1071,16 +1097,13 @@
     }
 
     function updateClientStats(data) {
+        $('input-hint').hidden = !activeMode || data.deviceLocked !== true;
         setText('stat-client-rx', number(data.receivedFps, 1));
         setText('stat-client-decode', number(data.decodedFps, 1));
         setText('stat-client-surface', number(data.surfaceFps, 1));
-        showText('stat-client-rx-note', '完整视频帧');
-        showText('stat-client-decode-time', '输入等待 {wait} · 解码 {codec}（P95）', {
-            wait: units(data.inputWait?.p95Ms, 'ms', 2), codec: units(data.codecResidence?.p95Ms, 'ms', 2)
-        });
-        if (data.surfaceGap?.samples) {
-            showText('stat-client-surface-gap', '间隔 P95 {ms} ms', { ms: number(data.surfaceGap.p95Ms, 2) });
-        } else showText('stat-client-surface-gap', '—');
+        setText('stat-client-input-wait', units(data.inputWait?.p95Ms, 'ms', 2));
+        setText('stat-client-decode-time', units(data.codecResidence?.p95Ms, 'ms', 2));
+        setText('stat-client-surface-gap', units(data.surfaceGap?.p95Ms, 'ms', 2));
         setText('stat-client-panel', units(data.displayHz > 0 ? data.displayHz : undefined, 'Hz',
             Math.abs(data.displayHz - Math.round(data.displayHz)) < .01 ? 0 : 2));
         setText('stat-client-drops', number(data.inputDrops));
@@ -1125,8 +1148,10 @@
 
     function resetStats() {
         liveMbps = undefined;
+        $('input-hint').hidden = true;
         for (const id of ['stat-fps', 'stat-capture-fps', 'stat-encode-fps', 'stat-bitrate', 'stat-latency', 'stat-frames',
-            'stat-client-rx', 'stat-client-decode', 'stat-client-surface', 'stat-client-decode-time', 'usb-stream-rate',
+            'stat-client-rx', 'stat-client-decode', 'stat-client-surface', 'stat-client-input-wait',
+            'stat-client-decode-time', 'stat-client-surface-gap', 'usb-stream-rate',
             'stat-client-panel', 'stat-client-drops', 'stat-client-pending', 'stat-client-info',
             'stat-send-queue', 'stat-queue-peak', 'stat-layer-present', 'stat-layer-gap', 'stat-trace-latency',
             'stat-trace-clock', 'stat-host-cpu', 'stat-host-gpu', 'stat-frame-gap', 'stream-mode', 'stream-refresh']) {
@@ -1134,7 +1159,7 @@
             $(id).textContent = '—';
             $(id).removeAttribute('title');
         }
-        for (const id of ['stat-client-surface-gap', 'badge-drop-rate', 'card-fps-target', 'stat-client-rx-note']) {
+        for (const id of ['badge-drop-rate', 'card-fps-target']) {
             showText(id, '—');
         }
         $('stream-refresh').hidden = true;
@@ -1290,6 +1315,14 @@
     $('btn-maximize').addEventListener('click', () => api.maximizeWindow());
     $('btn-close').addEventListener('click', () => api.closeWindow());
     $('btn-clear-log').addEventListener('click', () => $('log-console').replaceChildren());
+
+    const disconnectVirtualDisplay = $('switch-disconnect-virtual-display');
+    disconnectVirtualDisplay.checked = preferences.disconnectVirtualDisplay;
+    disconnectVirtualDisplay.addEventListener('change', () => {
+        preferences.disconnectVirtualDisplay = disconnectVirtualDisplay.checked;
+        savePreferences();
+        if (!serviceActive) notifyTrayConfig();
+    });
 
     $('select-theme').addEventListener('change', event => {
         preferences.theme = event.target.value;

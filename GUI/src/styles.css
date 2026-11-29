@@ -288,6 +288,17 @@ select:hover { border-color: var(--primary); }
     select option { align-items: center; min-height: 35px; padding: 3px 9px; border-radius: 7px; }
     select option:is(:hover, :focus-visible) { background: var(--surface-high); }
     select option:checked { color: var(--on-selected); background: var(--selected); font-weight: 650; }
+    #select-resolution optgroup { margin-block-start: 4px; }
+    #select-resolution optgroup > legend {
+        padding: 4px 8px;
+        font-size: 12px;
+        line-height: 16px;
+    }
+    #select-resolution option {
+        min-height: 32px;
+        padding: 4px 8px;
+        line-height: 20px;
+    }
 }
 
 .segmented { display: flex; padding: 2px; gap: 3px; border: 1px solid var(--outline); border-radius: var(--pill); }
@@ -378,7 +389,7 @@ input[type="range"]::-webkit-slider-thumb {
 .switch-row input::before { content: ''; display: block; width: 14px; height: 14px; margin: 4px; border-radius: 50%; background: var(--muted); }
 .switch-row input:checked { border-color: var(--primary); background: var(--primary); }
 .switch-row input:checked::before { transform: translateX(18px); background: var(--on-primary); }
-.check-row.input-row input { margin-inline-end: var(--action-inset); }
+.check-row.input-row input { grid-column: 3; margin-inline-end: var(--action-inset); }
 
 #page-diagnostics { gap: 12px; }
 .diagnostic-section {
@@ -402,6 +413,7 @@ input[type="range"]::-webkit-slider-thumb {
 /* Diagnostic grids align labels, values and notes across each row. */
 .metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); row-gap: 14px; }
 .client-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.client-metrics .metric { grid-row: span 2; }
 .metric {
     display: grid;
     grid-row: span 3;
@@ -417,7 +429,7 @@ input[type="range"]::-webkit-slider-thumb {
 }
 .metric-label { color: var(--muted); font-size: 13px; font-weight: 600; }
 .metric-note { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
-.field-hint.warning, .metric-note.warning, .stream-feedback.warning { color: var(--warning); }
+.field-hint.warning, .metric-note.warning, .stream-feedback.warning, .check-result.warning { color: var(--warning); }
 .metric-value {
     display: flex;
     align-items: baseline;
@@ -453,6 +465,7 @@ input[type="range"]::-webkit-slider-thumb {
     font-weight: 400;
 }
 #stream-mode, #stream-refresh, #stat-capture-fps, #stat-encode-fps { white-space: nowrap; }
+.client-metadata .data-value { white-space: nowrap; }
 .diagnostic-details { padding-top: 8px; border-top: 1px solid var(--divider); }
 .diagnostic-details summary { padding-block: 4px; color: var(--primary); font-size: 12px; }
 .diagnostic-details .metadata { margin-top: 8px; }

@@ -111,8 +111,13 @@ bool ScreenCapture::Initialize(ID3D11Device* device, HMONITOR monitor, int targe
         state.session = state.framePool.CreateCaptureSession(state.item);
         try { state.session.IsCursorCaptureEnabled(true); } catch (const winrt::hresult_error&) {}
         try {
-            state.session.MinUpdateInterval(winrt::Windows::Foundation::TimeSpan{ 0 });
-        } catch (const winrt::hresult_error&) {}
+            // Some Windows 11 24H2 builds cap capture at 60 FPS when the initial interval is zero.
+            state.session.MinUpdateInterval(std::chrono::milliseconds{ 1 });
+        } catch (const winrt::hresult_error& error) {
+            std::cerr << "[Capture] Could not set MinUpdateInterval to 1 ms (HRESULT 0x"
+                      << std::hex << static_cast<uint32_t>(error.code().value) << std::dec
+                      << "). Using the default capture interval.\n";
+        }
         return true;
     } catch (const winrt::hresult_error& error) {
         std::cerr << "[Capture] Initialization failed: " << winrt::to_string(error.message()) << '\n';
