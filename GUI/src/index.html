@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self'; script-src 'self'; style-src 'self'">
-    <title>ReDisplay 1.3</title>
+    <title>ReDisplay</title>
     <link rel="stylesheet" href="styles.css">
     <script src="../i18n.js" defer></script>
     <script src="../profiles.js" defer></script>
@@ -15,7 +15,7 @@
         <div class="brand">
             <img src="../assets/icon.png" width="22" height="22" alt="">
             <span>ReDisplay</span>
-            <span class="version-tag">v1.3.4</span>
+            <span id="app-version" class="version-tag" hidden></span>
         </div>
         <div class="window-controls">
             <button id="btn-tray-min" class="icon-button" data-label="隐藏至托盘">
@@ -308,7 +308,6 @@
                                     <div class="metric-value"><strong id="usb-speed">—</strong><small>Mbps</small></div>
                                 </div>
                                 <dl class="metadata usb-metadata">
-                                <div><dt data-t="协商速率">协商速率</dt><dd id="usb-negotiated">—</dd></div>
                                 <div><dt data-t="最近测试">最近测试</dt><dd id="usb-test-time" class="data-value">—</dd></div>
                                 <div><dt data-t="当前串流码率">当前串流码率</dt><dd id="usb-stream-rate" class="data-value">—</dd></div>
                                 </dl>
@@ -357,29 +356,33 @@
                         </div>
                         <p id="palette-name" class="field-hint"></p>
                     </div>
-                    <section class="page-section">
-                        <h2 data-t="高级设置">高级设置</h2>
-                        <div class="form-field advanced-field">
-                            <span class="field-label" id="buffer-label" data-t="发送队列">发送队列</span>
-                            <div id="seg-buffermode" class="segmented" role="group" aria-labelledby="buffer-label">
-                                <button data-stream-setting data-mode="lowlatency" aria-pressed="true" data-t="低延迟 · 2 帧">低延迟 · 2 帧</button>
-                                <button data-stream-setting data-mode="smooth" aria-pressed="false" data-t="平滑优先 · 12 帧">平滑优先 · 12 帧</button>
-                            </div>
-                            <p class="field-hint" data-t="推荐低延迟。较大的队列提供更多缓冲，积压时会增加延迟。">推荐低延迟。较大的队列提供更多缓冲，积压时会增加延迟。</p>
+                    <div class="page-section settings-switches">
+                        <label class="switch-row" for="switch-trace">
+                            <span><span data-t="图层呈现与链路追踪">图层呈现与链路追踪</span><small id="trace-hint" data-t="提供更详细的图层呈现/逐帧延迟数据（将增加采样开销）">提供更详细的图层呈现/逐帧延迟数据（将增加采样开销）</small></span>
+                            <input data-stream-setting id="switch-trace" type="checkbox" role="switch" aria-describedby="trace-hint">
+                        </label>
+                        <label class="switch-row" for="switch-login">
+                            <span><span data-t="开机自启动">开机自启动</span></span>
+                            <input id="switch-login" type="checkbox" role="switch" disabled>
+                        </label>
+                        <div class="switch-row auto-connect-row">
+                            <label for="switch-auto-connect" data-t="插入设备后自动投屏">插入设备后自动投屏</label>
+                            <select id="select-auto-device" data-label="默认投屏设备" aria-describedby="auto-connect-device" disabled>
+                                <button type="button"><selectedcontent></selectedcontent></button>
+                            </select>
+                            <input id="switch-auto-connect" type="checkbox" role="switch" disabled>
+                            <p id="auto-connect-device" class="field-hint" hidden></p>
                         </div>
                         <label class="switch-row" for="switch-autoreconnect">
-                            <span><span data-t="自动重连">自动重连</span><small data-t="中断后等待同一设备恢复连接">中断后等待同一设备恢复连接</small></span>
+                            <span><span data-t="断线自动重连">断线自动重连</span></span>
                             <input data-stream-setting id="switch-autoreconnect" type="checkbox" role="switch" checked>
                         </label>
                         <label class="switch-row" for="switch-disconnect-virtual-display">
-                            <span><span data-t="停流后断开虚拟显示器">停流后断开虚拟显示器</span><small data-t="从下次串流开始生效，仅断开本次使用的虚拟扩展屏">从下次串流开始生效，仅断开本次使用的虚拟扩展屏</small></span>
-                            <input id="switch-disconnect-virtual-display" type="checkbox" role="switch">
+                            <span><span data-t="自动关闭虚拟扩展屏">自动关闭虚拟扩展屏</span><small id="disconnect-display-hint" data-t="结束串流后关闭虚拟扩展屏（下次串流时生效）">结束串流后关闭虚拟扩展屏（下次串流时生效）</small></span>
+                            <input id="switch-disconnect-virtual-display" type="checkbox" role="switch" aria-describedby="disconnect-display-hint">
                         </label>
-                        <label class="switch-row" for="switch-trace">
-                            <span><span data-t="图层呈现与链路追踪">图层呈现与链路追踪</span><small data-t="采样图层呈现与逐帧延迟。默认关闭，开启会增加采样开销。">采样图层呈现与逐帧延迟。默认关闭，开启会增加采样开销。</small></span>
-                            <input data-stream-setting id="switch-trace" type="checkbox" role="switch">
-                        </label>
-                    </section>
+                    </div>
+                    <p id="automation-error" class="field-hint warning" role="status" hidden></p>
                 </section>
                 </div>
             </div>

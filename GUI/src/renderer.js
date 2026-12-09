@@ -101,27 +101,29 @@
         fps: 180,
         bitrate: 60,
         width: 1920,
-        height: 1080,
-        bufferMode: 'lowlatency'
+        height: 1080
     };
     const profileButtons = document.querySelectorAll('[data-profile]');
     const bitrateSteps = [20, 40, 60, 80, 100];
     let inputChangePending = false;
-    const bufferButtons = document.querySelectorAll('[data-mode]');
     let preferredFps = settings.fps;
     let manualFps = false;
     const standardSizes = [[1920, 1080], [2560, 1440], [1920, 1200], [2560, 1600]]
         .flatMap(([width, height]) => [{ width, height }, { width: height, height: width }]);
     const virtualRates = [60, 90, 120, 144, 180];
     let rates = virtualRates;
-    const linkReports = new Map();
     const deviceSpecs = new Map();
     const capabilities = new Map();
     let activeSerial = '';
     let activeMode;
     let recommendation;
     const speedResults = new Map();
-    let testingSerial = '';
+    let usbSerials = new Set();
+    let autoConnectSerial = '';
+    let autoConnectEnabled = false;
+    let automationReady = false;
+    let changingAutoConnect = false;
+    let refreshDevicesAgain = false;
     const pages = {
         connect: ['连接', '选择接收设备和采集显示器。'],
         picture: ['画面', '选择串流帧率、分辨率和编码设置。'],
@@ -223,9 +225,7 @@
             renderUsbResult();
             return;
         }
-        const { width, height, fps, usbTier } = specs.value;
-        linkReports.set(serial, usbTier && usbTier !== 'USB 链路未知' ? usbTier : '未知');
-        renderUsbResult();
+        const { width, height, fps } = specs.value;
         deviceSpecs.set(serial, specs.value);
         renderDisplay();
         if (width > 0 && height > 0) {
@@ -239,7 +239,10 @@
     }
 
     async function loadDevices() {
-        if (deviceLoading) return;
+        if (deviceLoading) {
+            refreshDevicesAgain = true;
+            return;
+        }
         deviceLoading = true;
         const refresh = $('btn-refresh-devices');
         refresh.disabled = true;
@@ -254,7 +257,8 @@
             if (serviceActive && priorDevice && !devices.some(d => d.serial === previous)) {
                 devices = [...devices, { ...priorDevice, waiting: true }];
             }
-            const preferred = devices.find(d => d.serial === previous) || devices.find(d => d.is_tablet) || devices[0];
+            const preferred = devices.find(d => d.serial === (activeSerial || previous)) ||
+                devices.find(d => d.serial === autoConnectSerial) || devices.find(d => d.is_tablet) || devices[0];
             controls.device.replaceChildren(controls.device.firstElementChild, ...devices.map(device => {
                 const name = deviceLabel(device);
                 const duplicate = devices.some(d => d !== device && deviceLabel(d) === name);
@@ -268,6 +272,7 @@
                 controls.device.add(optionWithLabel(() => t('未找到已授权设备'), ''));
                 appendLog(t('未找到已授权的 Android 设备。'), 'warn');
             }
+            prioritizeUsbSpeed(controls.device.value);
             await inspectDevice(controls.device.value);
             if (!preferred && !adbPath) {
                 showText('device-hint', '请先在下方设置 ADB，再连接 Android 设备。');
@@ -286,10 +291,16 @@
             refresh.disabled = false;
             showText(refresh.id, '刷新');
             renderAdbStatus();
+            renderAutoConnect();
+            if (refreshDevicesAgain) {
+                refreshDevicesAgain = false;
+                void loadDevices();
+            }
         }
     }
 
     controls.device.addEventListener('change', () => {
+        prioritizeUsbSpeed(controls.device.value, true);
         inspectDevice(controls.device.value);
         settingsChanged();
     });
@@ -353,9 +364,7 @@
     function renderUsbResult() {
         const serial = controls.device.value;
         const result = speedResults.get(serial);
-        const tier = linkReports.get(serial);
-        const hasRate = tier && tier !== '未知';
-        const busy = testingSerial === serial && Boolean(serial);
+        const busy = result?.busy === true;
         const measured = Number.isFinite(result?.speedMbps);
         const failed = Boolean(result?.error && !busy);
         $('dot-usb').dataset.state = busy || failed ? 'warning' : measured ? 'ready' : '';
@@ -363,7 +372,6 @@
             : measured ? '{speed} Mbps' : failed ? '测速失败' : '尚未测速', {
             speed: () => number(result?.speedMbps, 1)
         });
-        showText('usb-negotiated', !serial ? '等待设备' : hasRate ? tier : '设备未报告速率');
         $('usb-speed').textContent = number(result?.speedMbps, 1);
         showText('usb-test-time', result?.time ? '{time}' : '尚未测速', {
             time: () => new Date(result.time).toLocaleString(preferences.language, { dateStyle: 'short', timeStyle: 'short' })
@@ -374,8 +382,8 @@
         else showText('usb-test-state', measured ? '测速已完成。' : '通过 ADB 传输 10 MiB 数据测量实际吞吐。');
         $('usb-test-state').classList.toggle('warning', failed);
         const selectable = serial && !devices.find(device => device.serial === serial)?.waiting;
-        $('btn-open-usb').disabled = !selectable || Boolean(testingSerial);
-        $('btn-test-usb').disabled = !selectable || Boolean(testingSerial);
+        $('btn-open-usb').disabled = !selectable || busy;
+        $('btn-test-usb').disabled = !selectable || busy;
         const action = busy ? '测速中…' : measured ? '重新测速' : '测速';
         showText('btn-open-usb', action);
         showText('btn-test-usb', action === '测速' ? '开始测速' : action);
@@ -383,22 +391,21 @@
 
     async function testUsbSpeed() {
         const serial = controls.device.value;
-        if (!serial || testingSerial) return;
-        testingSerial = serial;
-        renderUsbResult();
+        if (!serial || speedResults.get(serial)?.busy) return;
         try {
             const result = await api.testUsbSpeed(serial);
             if (!result.success || !Number.isFinite(result.speedMbps)) throw new Error(result.error || t('测速失败'));
-            speedResults.set(serial, { ...result, time: Date.now() });
             appendLog(t('ADB 文件传输 {speed} Mbps', { speed: result.speedMbps.toFixed(1) }));
         } catch (error) {
-            speedResults.set(serial, { ...speedResults.get(serial), error: error.message });
             appendLog(t('USB 测速失败 · {error}', { error: error.message }), 'error');
-        } finally {
-            testingSerial = '';
-            renderUsbResult();
         }
     }
+
+    api.onUsbMeasurement(({ serial, result }) => {
+        if (result) speedResults.set(serial, result);
+        else speedResults.delete(serial);
+        renderUsbResult();
+    });
 
     $('btn-open-usb').addEventListener('click', testUsbSpeed);
     $('btn-test-usb').addEventListener('click', testUsbSpeed);
@@ -764,11 +771,6 @@
         updateRangeTicks('bitrate-ticks', value);
     }
 
-    function setBufferMode(mode) {
-        settings.bufferMode = mode;
-        selectButtons(bufferButtons, 'mode', mode);
-    }
-
     function applySettings(config) {
         if (config.serial !== undefined) controls.device.value = config.serial;
         if (config.displayName !== undefined) controls.display.value = config.displayName || '';
@@ -782,7 +784,6 @@
         if (config.fps !== undefined) manualFps = true;
         preferredFps = config.fps ?? preferredFps;
         setBitrate(settings.bitrate);
-        setBufferMode(config.bufferMode || settings.bufferMode);
         selectButtons(profileButtons, 'profile', settings.profile);
         showText('profile-hint', profiles[settings.profile].description);
         renderDisplay();
@@ -802,10 +803,6 @@
     controls.bitrate.addEventListener('input', () => setBitrate(Number(controls.bitrate.value)));
     controls.bitrate.addEventListener('change', () => changeBitrate(Number(controls.bitrate.value)));
     renderRangeTicks('bitrate-ticks', bitrateSteps, changeBitrate);
-    bufferButtons.forEach(button => button.addEventListener('click', () => {
-        setBufferMode(button.dataset.mode);
-        settingsChanged();
-    }));
     controls.reconnect.addEventListener('change', settingsChanged);
     controls.trace.addEventListener('change', settingsChanged);
     controls.input.addEventListener('change', async () => {
@@ -1176,7 +1173,22 @@
     };
 
     api.onStreamEvent(data => {
-        if (data.type === 'stats') {
+        if (data.type === 'auto-start') {
+            activeSerial = data.serial;
+            serviceActive = applying = true;
+            const previous = controls.device.value;
+            const selectable = devices.some(device => device.serial === data.serial);
+            applySettings({ displayName: '', serial: selectable ? data.serial : undefined });
+            if (controls.device.value !== previous) void inspectDevice(data.serial);
+            showFeedback('');
+            setStatus('connecting', '正在自动连接');
+            renderPendingSettings();
+        } else if (data.type === 'auto-mode') {
+            const config = { ...data.config };
+            if (!config.fps) delete config.fps;
+            applySettings({ ...config, serial: controls.device.value });
+            savedConfig = { ...streamConfig(), ...config };
+        } else if (data.type === 'stats') {
             updateStats(data);
         } else if (data.type === 'input_result' && data.success && activeMode?.session === data.session) {
             activeMode.input = controls.input.checked = data.input;
@@ -1316,6 +1328,102 @@
     $('btn-close').addEventListener('click', () => api.closeWindow());
     $('btn-clear-log').addEventListener('click', () => $('log-console').replaceChildren());
 
+    function renderAutoConnect() {
+        const toggle = $('switch-auto-connect');
+        const select = $('select-auto-device');
+        const choices = [...usbSerials];
+        if (autoConnectSerial && !usbSerials.has(autoConnectSerial)) choices.unshift(autoConnectSerial);
+        const options = choices.map(serial => optionWithLabel(() => {
+            const device = devices.find(item => item.serial === serial);
+            const label = device ? deviceLabel(device) : serial;
+            if (!usbSerials.has(serial)) return t('{name} · 等待重连', { name: label });
+            return device && devices.some(item => item.serial !== serial && deviceLabel(item) === label)
+                ? label + ' · ' + serial : label;
+        }, serial));
+        const placeholder = optionWithLabel(() => t('选择默认设备'), '');
+        placeholder.disabled = true;
+        select.replaceChildren(select.firstElementChild, placeholder, ...options);
+        select.value = autoConnectSerial;
+        select.disabled = !automationReady || changingAutoConnect || usbSerials.size === 0;
+        toggle.checked = autoConnectEnabled;
+        toggle.disabled = !automationReady || changingAutoConnect || !autoConnectSerial;
+        $('auto-connect-device').hidden = usbSerials.size > 0 || Boolean(autoConnectSerial);
+        showText('auto-connect-device', '请先在连接页选择已授权的 USB 设备');
+    }
+
+    function prioritizeUsbSpeed(serial, retry = false) {
+        if (serial) void api.prioritizeUsbSpeed(serial, retry).catch(error => {
+            appendLog(t('USB 测速失败 · {error}', { error: error.message }), 'error');
+        });
+    }
+
+    function showAutomationError(error) {
+        $('automation-error').hidden = !error;
+        showText('automation-error', error ? '无法更新自动化设置 · {error}' : '',
+            { error: error?.message });
+    }
+
+    async function refreshAutomation() {
+        try {
+            const state = await api.getAutomation();
+            if (!automationReady) {
+                $('switch-login').checked = state.startsAtLogin;
+                $('switch-login').disabled = false;
+                for (const [serial, result] of state.measurements) speedResults.set(serial, result);
+                renderUsbResult();
+            }
+            if (!changingAutoConnect) {
+                autoConnectSerial = state.autoConnectSerial;
+                autoConnectEnabled = state.autoConnectEnabled;
+            }
+            usbSerials = new Set(state.usbSerials);
+            automationReady = true;
+            renderAutoConnect();
+        } catch (error) {
+            showAutomationError(error);
+        }
+    }
+
+    $('switch-login').addEventListener('change', async event => {
+        const toggle = event.currentTarget;
+        const requested = toggle.checked;
+        toggle.disabled = true;
+        showAutomationError();
+        try {
+            toggle.checked = await api.setStartAtLogin(requested);
+        } catch (error) {
+            toggle.checked = !requested;
+            showAutomationError(error);
+        } finally {
+            toggle.disabled = false;
+        }
+    });
+    async function changeAutoConnect(serial, enabled) {
+        changingAutoConnect = true;
+        renderAutoConnect();
+        showAutomationError();
+        try {
+            await api.setAutoConnect(serial, enabled);
+            autoConnectSerial = serial;
+            autoConnectEnabled = enabled;
+        } catch (error) {
+            showAutomationError(error);
+        } finally {
+            changingAutoConnect = false;
+            renderAutoConnect();
+        }
+    }
+    $('switch-auto-connect').addEventListener('change', event => {
+        void changeAutoConnect(autoConnectSerial, event.currentTarget.checked);
+    });
+    $('select-auto-device').addEventListener('change', event => {
+        void changeAutoConnect(event.currentTarget.value, autoConnectEnabled);
+    });
+    api.onUsbDevicesChanged(() => {
+        void refreshAutomation();
+        void loadDevices();
+    });
+
     const disconnectVirtualDisplay = $('switch-disconnect-virtual-display');
     disconnectVirtualDisplay.checked = preferences.disconnectVirtualDisplay;
     disconnectVirtualDisplay.addEventListener('change', () => {
@@ -1357,4 +1465,10 @@
     renderDisplay();
     loadDevices();
     loadDisplays();
+    void refreshAutomation();
+    void api.getAppVersion().then(version => {
+        setText('app-version', 'v' + version);
+        $('app-version').hidden = false;
+        document.title = 'ReDisplay ' + version;
+    }).catch(error => appendLog(error.message, 'error'));
 })();

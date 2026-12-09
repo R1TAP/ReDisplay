@@ -1,7 +1,7 @@
 {
   "name": "redisplay-gui",
-  "version": "1.3.4",
-  "hostVersion": "1.3.4",
+  "version": "1.3.5",
+  "hostVersion": "1.3.5",
   "clientVersion": "1.3.4",
   "description": "Ultra-Low Latency Wired Secondary Display System",
   "main": "main.js",

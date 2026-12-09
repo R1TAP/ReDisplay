@@ -1,6 +1,7 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('api', {
+    getAppVersion: () => ipcRenderer.invoke('get-app-version'),
     // Window controls
     minimizeWindow: () => ipcRenderer.send('window-minimize'),
     maximizeWindow: () => ipcRenderer.send('window-maximize'),
@@ -29,6 +30,12 @@ contextBridge.exposeInMainWorld('api', {
     getGpuInfo: () => ipcRenderer.invoke('get-gpu-info'),
     detectDeviceSpecs: (serial) => ipcRenderer.invoke('detect-device-specs', serial),
     testUsbSpeed: (serial) => ipcRenderer.invoke('test-usb-speed', serial),
+    getAutomation: () => ipcRenderer.invoke('get-automation'),
+    setStartAtLogin: enabled => ipcRenderer.invoke('set-start-at-login', enabled),
+    setAutoConnect: (serial, enabled) => ipcRenderer.invoke('set-auto-connect', serial, enabled),
+    prioritizeUsbSpeed: (serial, retry) => ipcRenderer.invoke('prioritize-usb-speed', serial, retry),
+    onUsbMeasurement: callback => ipcRenderer.on('usb-measurement', (event, data) => callback(data)),
+    onUsbDevicesChanged: callback => ipcRenderer.on('usb-devices-changed', () => callback()),
 
     // Client APK Management
     checkClientInstalled: (serial) => ipcRenderer.invoke('check-client-installed', serial),

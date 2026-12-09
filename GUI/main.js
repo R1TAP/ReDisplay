@@ -34,7 +34,6 @@ let currentConfig = {
     bitrate: 60,
     width: 1920,
     height: 1080,
-    bufferMode: 'lowlatency',
     orientation: 'landscape',
     autoResolution: true
 };
@@ -47,7 +46,19 @@ let lastTrayUpdateTime = 0;
 let performanceReport = null;
 let lastReport = null;
 let activeHostConfig;
+let activeUsbDevice;
+let activeHostReconnect = false;
 const pendingSettings = new Map();
+const usbDevices = new Map();
+const usbMeasurements = new Map();
+const usbTests = new Map();
+let usbPollRunning = false;
+let watchedAdb = '';
+let autoConnectSerial = '';
+let autoConnectEnabled = false;
+let automaticBenchmark = false;
+const startupName = 'ReDisplay';
+const startupArg = '--login-startup';
 
 function setLiveSetting(name, value) {
     const child = hostProcess;
@@ -154,18 +165,19 @@ function getDriverScriptPath(action) {
     return '';
 }
 
-function createWindow() {
+function createWindow(hidden) {
     const appIcon = fs.existsSync(path.join(__dirname, 'assets', 'icon.ico'))
         ? path.join(__dirname, 'assets', 'icon.ico')
         : path.join(__dirname, 'assets', 'icon.png');
 
     mainWindow = new BrowserWindow({
-        title: 'ReDisplay 1.3',
+        title: 'ReDisplay ' + version,
         width: 880,
         height: 630,
         minWidth: 660,
         minHeight: 480,
         frame: false,
+        show: !hidden,
         backgroundColor: '#141218',
         icon: appIcon,
         webPreferences: {
@@ -230,7 +242,7 @@ function updateTrayMenu() {
         const width = currentConfig.actualWidth || currentConfig.width;
         const height = currentConfig.actualHeight || currentConfig.height;
         template.push({
-            label: width + ' × ' + height + ' · ' + t(currentConfig.bufferMode === 'smooth' ? '平滑优先' : '低延迟'),
+            label: width + ' × ' + height,
             enabled: false
         });
         const device = activeStreamDeviceName || activeStreamSerial;
@@ -320,6 +332,166 @@ async function runAdb(serial, args, timeout = 10000) {
     return execFileAsync(adb, [...(serial ? ['-s', serial] : []), ...args], { timeout, windowsHide: true });
 }
 
+function readAdbTransportSnapshot(adb) {
+    return new Promise(resolve => {
+        // The first track-devices record is a full snapshot prefixed by a four-digit hex byte count.
+        const child = spawn(adb, ['track-devices', '--proto-text'], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+        let buffer = Buffer.alloc(0);
+        const timer = setTimeout(() => finish(null), 1500);
+        function finish(result) {
+            clearTimeout(timer);
+            if (child.exitCode === null && !child.killed) child.kill();
+            resolve(result);
+        }
+        child.once('error', () => finish(null));
+        child.once('close', () => finish(null));
+        child.stdout.on('data', chunk => {
+            buffer = Buffer.concat([buffer, chunk]);
+            if (buffer.length < 4) return;
+            const prefix = buffer.toString('ascii', 0, 4);
+            if (!/^[0-9a-f]{4}$/i.test(prefix)) return finish(null);
+            const size = parseInt(prefix, 16);
+            if (buffer.length < 4 + size) return;
+            const snapshot = buffer.toString('utf8', 4, 4 + size);
+            const transports = new Set();
+            for (const [, device] of snapshot.matchAll(/device\s*\{([^}]+)\}/g)) {
+                const id = device.match(/^\s*transport_id:\s*(\d+)\s*$/m)?.[1];
+                if (id && /^\s*connection_type:\s*USB\s*$/m.test(device)) transports.add(id);
+            }
+            finish(transports);
+        });
+    });
+}
+
+async function readUsbDevices(adb) {
+    const { stdout } = await runAdb('', ['devices', '-l'], 3000);
+    const devices = stdout.split(/\r?\n/).map(line => line.match(/^(\S+)\s+device\s+(.*)$/))
+        .filter(Boolean).map(([, serial, details]) => ({
+            serial,
+            transport: details.match(/\btransport_id:(\d+)\b/)?.[1],
+            usb: /(?:^|\s)usb:\S+/.test(details)
+        }));
+    // The Windows ADB backend can omit USB addresses, including on older Platform-Tools.
+    const candidates = devices.filter(device => !device.usb && !/:\d+$|\.local\.?$|\._tcp\.?$|^emulator-/.test(device.serial));
+    if (candidates.length) {
+        const attached = new Set((await queryHost('--list-usb-serials', 'serials')).map(serial => serial.toUpperCase()));
+        for (const device of candidates) device.usb = attached.has(device.serial.toUpperCase());
+    }
+    const unclassified = candidates.filter(device => !device.usb);
+    if (unclassified.length) {
+        let singleUsb = '';
+        if (unclassified.length === 1 && devices.every(device => !device.usb)) {
+            try {
+                const result = await execFileAsync(adb, ['-d', 'get-serialno'], { windowsHide: true, timeout: 2000 });
+                singleUsb = result.stdout.trim();
+            } catch {
+                // Fall through to the structured listing for ambiguous transports.
+            }
+        }
+        if (singleUsb) {
+            unclassified[0].usb = unclassified[0].serial === singleUsb;
+        } else {
+            const transports = await readAdbTransportSnapshot(adb);
+            for (const device of unclassified) device.usb = transports?.has(device.transport) === true;
+        }
+    }
+    return devices.filter(device => device.usb);
+}
+
+async function pollUsbDevices() {
+    if (usbPollRunning || adbChanging || quitRequested) return;
+    usbPollRunning = true;
+    try {
+        const adb = getAdbPath();
+        const devices = adb ? await readUsbDevices(adb) : [];
+        if (quitRequested || adbChanging || adb !== getAdbPath()) return;
+        const seen = new Map(devices.map(device => [device.serial, device.transport]));
+        const adbChanged = watchedAdb !== adb;
+        let changed = adbChanged;
+        for (const [serial, device] of usbDevices) {
+            if (!adbChanged && seen.has(serial) && seen.get(serial) === device.transport) continue;
+            usbDevices.delete(serial);
+            publishUsbMeasurement(serial, null);
+            changed = true;
+        }
+        for (const device of devices) {
+            if (!usbDevices.has(device.serial)) {
+                usbDevices.set(device.serial, device);
+                changed = true;
+            }
+        }
+        if (changed) sendToWindow('usb-devices-changed');
+        watchedAdb = adb;
+    } catch {
+        // A failed enumeration does not imply that every device was disconnected.
+        return;
+    } finally {
+        usbPollRunning = false;
+    }
+    runUsbAutomation();
+}
+
+function runUsbAutomation() {
+    if (quitRequested || adbChanging || driverChanging) return;
+    const target = autoConnectEnabled ? usbDevices.get(autoConnectSerial) : undefined;
+    if (target && activeStreamSerial === target.serial && activeUsbDevice === target) target.attempted = true;
+    const replacing = hostProcess && activeHostReconnect && target?.serial === activeStreamSerial &&
+        activeUsbDevice && activeUsbDevice !== target;
+    const canStart = target && !target.attempted && ((!hostProcess && streamStatus === 'idle') || replacing);
+    const pending = [...usbDevices.values()].filter(item => !item.measured);
+    const device = (canStart && !target.measured && target) || pending.find(item => item.selected) ||
+        pending[0];
+    if (canStart && target.measured && !usbTests.has(target.serial)) {
+        target.attempted = true;
+        const config = {
+            ...currentConfig, serial: target.serial, display: null, displayName: '', autoResolution: true
+        };
+        sendToWindow('stream-event', { type: 'auto-start', serial: target.serial, config });
+        void startHostProcess(config, false, target).then(result => {
+            if (!result.success && !result.cancelled) {
+                sendToWindow('stream-status', { status: 'error', message: result.error });
+            }
+        });
+    }
+    if (!device || automaticBenchmark) return;
+    automaticBenchmark = true;
+    device.measured = true;
+    void measureUsb(device.serial).finally(() => { automaticBenchmark = false; });
+}
+
+function publishUsbMeasurement(serial, result) {
+    if (result) usbMeasurements.set(serial, result);
+    else usbMeasurements.delete(serial);
+    sendToWindow('usb-measurement', { serial, result });
+}
+
+function measureUsb(serial) {
+    const device = usbDevices.get(serial);
+    const adb = getAdbPath();
+    if (!adb || typeof serial !== 'string' || !/^[\w.:%\[\]-]+$/.test(serial)) {
+        return Promise.resolve({ success: false, error: t('请连接并授权 Android 设备，然后刷新设备列表。') });
+    }
+    const existing = usbTests.get(serial);
+    if (existing?.device === device && existing?.adb === adb) return existing.promise;
+    const previous = usbMeasurements.get(serial);
+    const request = { adb, device };
+    publishUsbMeasurement(serial, { ...previous, busy: true, error: undefined });
+    const target = device?.transport ? ['-t', device.transport] : ['-s', serial];
+    request.promise = testUsbSpeed((args, timeout = 10000) =>
+        execFileAsync(adb, [...target, ...args], { timeout, windowsHide: true })).then(result => {
+        if (usbTests.get(serial) !== request) return result;
+        usbTests.delete(serial);
+        if (usbDevices.get(serial) === device && getAdbPath() === adb) {
+            publishUsbMeasurement(serial, result.success
+                ? { speedMbps: result.speedMbps, time: Date.now() }
+                : { ...previous, busy: false, error: result.error });
+        }
+        return result;
+    });
+    usbTests.set(serial, request);
+    return request.promise;
+}
+
 function hostOptions() {
     return {
         cwd: path.dirname(getHostExePath()),
@@ -392,30 +564,25 @@ async function readDeviceOrientation(serial) {
     } catch {
         // An unavailable device orientation leaves the landscape default in place.
     }
-    return 'landscape';
+    return '';
 }
 
 async function detectDeviceSpecs(serial) {
-    const unknown = { width: 0, height: 0, fps: 0, usbTier: 'USB 链路未知' };
+    const unknown = { width: 0, height: 0, fps: 0, panelRates: [] };
     try {
         const { stdout } = await runAdb(serial, ['shell',
-            "wm size; dumpsys display | grep 'DisplayDeviceInfo'; cat /sys/class/udc/*/current_speed 2>/dev/null; true"]);
+            "wm size; dumpsys display | grep 'DisplayDeviceInfo'; true"]);
         const size = stdout.match(/Physical size:\s*(\d+)x(\d+)/i);
         const internalDisplay = stdout.split(/\r?\n/).find(line => line.includes('type INTERNAL')) || '';
         const modeRates = [...internalDisplay.matchAll(/\bfps[=:]\s*(\d+(?:\.\d+)?)/g)].map(m => Number(m[1]));
-        let usbTier = unknown.usbTier;
-        if (/^super-speed-plus\s*$/m.test(stdout)) usbTier = 'USB SuperSpeedPlus';
-        else if (/^super-speed\s*$/m.test(stdout)) usbTier = 'USB SuperSpeed (5 Gbps)';
-        else if (/^high-speed\s*$/m.test(stdout)) usbTier = 'USB High-Speed (480 Mbps)';
-        else if (/^full-speed\s*$/m.test(stdout)) usbTier = 'USB Full-Speed (12 Mbps)';
         return { width: Number(size?.[1] || 0), height: Number(size?.[2] || 0),
-            fps: Math.round(Math.max(0, ...modeRates)), panelRates: [...new Set(modeRates.map(Math.round))], usbTier };
+            fps: Math.round(Math.max(0, ...modeRates)), panelRates: [...new Set(modeRates.map(Math.round))] };
     } catch {
         return unknown;
     }
 }
 
-async function testUsbSpeed(serial) {
+async function testUsbSpeed(run) {
     let dir;
     const suffix = randomBytes(8).toString('hex');
     const remote = '/data/local/tmp/redisplay-' + suffix + '.bin';
@@ -425,7 +592,7 @@ async function testUsbSpeed(serial) {
         const file = path.join(dir, 'speedtest.bin');
         await fs.promises.writeFile(file, await promisify(randomBytes)(bytes));
         const started = process.hrtime.bigint();
-        await runAdb(serial, ['push', '-Z', file, remote], 30000);
+        await run(['push', '-Z', file, remote], 12000);
         const seconds = Number(process.hrtime.bigint() - started) / 1e9;
         const speedMbps = bytes * 8 / seconds / 1_000_000;
         return { success: true, speedMbps };
@@ -435,7 +602,7 @@ async function testUsbSpeed(serial) {
         if (dir) {
             await Promise.allSettled([
                 fs.promises.unlink(path.join(dir, 'speedtest.bin')).finally(() => fs.promises.rmdir(dir)),
-                runAdb(serial, ['shell', 'rm', '-f', remote])
+                run(['shell', 'rm', '-f', remote], 3000)
             ]);
         }
     }
@@ -658,7 +825,7 @@ function releaseHost() {
     return hostShutdown;
 }
 
-async function startHostProcess(config, resume = false) {
+async function startHostProcess(config, resume = false, automaticDevice) {
     if (adbChanging) return { success: false, error: t('正在配置 ADB，请稍后再启动。') };
     if (driverChanging) return { success: false, error: t('正在更新虚拟显示驱动，请稍后再启动。') };
     const id = ++requestId;
@@ -667,7 +834,7 @@ async function startHostProcess(config, resume = false) {
     await releaseHost();
     if (id !== requestId || quitRequested) return { success: false, cancelled: true };
 
-    currentConfig = { ...currentConfig, ...config };
+    if (!automaticDevice) currentConfig = { ...currentConfig, ...config };
     const exe = getHostExePath();
     const failed = error => {
         if (id !== requestId) return { success: false, cancelled: true };
@@ -694,6 +861,9 @@ async function startHostProcess(config, resume = false) {
         if (id !== requestId || quitRequested) return { success: false, cancelled: true };
         if (check.error) return failed(t('Android 应用检查失败 · {error}', { error: check.error }));
         if (check.update) return failed(t('Android 应用版本不匹配，请在连接页更新。'));
+        if (automaticDevice && !check.installed) {
+            return failed(t('自动连接需要提前安装 Android 应用。'));
+        }
         if (!check.installed) {
             sendToWindow('stream-event', { type: 'state', status: 'connecting', phase: 'installing', message: t('正在安装 Android 应用') });
             const installed = await installClientApk(serial);
@@ -703,8 +873,17 @@ async function startHostProcess(config, resume = false) {
         }
     }
 
+    if (automaticDevice) {
+        const [orientation, specs] = await Promise.all([readDeviceOrientation(serial), detectDeviceSpecs(serial)]);
+        if (id !== requestId || quitRequested) return { success: false, cancelled: true };
+        const confirmedOrientation = orientation || await readDeviceOrientation(serial);
+        if (id !== requestId || quitRequested) return { success: false, cancelled: true };
+        if (!confirmedOrientation) return failed(t('无法读取 Android 屏幕方向，请解锁设备后重试。'));
+        config = { ...config, width: specs.width || config.width, height: specs.height || config.height,
+            fps: specs.fps, orientation: confirmedOrientation };
+    }
     if (config.autoResolution === true && Number.isInteger(config.width) && Number.isInteger(config.height)) {
-        const orientation = await readDeviceOrientation(serial);
+        const orientation = automaticDevice ? config.orientation : (await readDeviceOrientation(serial) || 'landscape');
         if (id !== requestId || quitRequested) return { success: false, cancelled: true };
         const wide = Math.max(config.width, config.height);
         const narrow = Math.min(config.width, config.height);
@@ -713,23 +892,40 @@ async function startHostProcess(config, resume = false) {
             height: orientation === 'portrait' ? wide : narrow };
     }
 
+    if (automaticDevice && (!autoConnectEnabled || autoConnectSerial !== serial || usbDevices.get(serial) !== automaticDevice)) {
+        streamStatus = 'idle';
+        updateTrayMenu();
+        sendToWindow('stream-status', { status: 'stopped' });
+        return { success: false, cancelled: true };
+    }
     const args = ['--gui', '--serial', serial, '--display', String(config.display ?? -1)];
     if (config.displayName) args.push('--display-name', config.displayName);
     for (const [key, flag] of Object.entries({ fps: 'fps', bitrate: 'bitrate', width: 'width', height: 'height',
-        bufferMode: 'buffer-mode', port: 'port', profile: 'profile' })) {
+        port: 'port', profile: 'profile' })) {
         if (config[key] !== undefined && config[key] !== null) args.push('--' + flag, String(config[key]));
     }
-    if (config.autoReconnect === false) args.push('--no-reconnect');
+    const attached = usbDevices.get(serial);
+    const managedReconnect = autoConnectEnabled && autoConnectSerial === serial ? attached : undefined;
+    const hostReconnect = !managedReconnect && config.autoReconnect !== false;
+    if (!hostReconnect) args.push('--no-reconnect');
+    if (automaticDevice) args.push('--match-virtual-mode');
     if (config.trace === true) args.push('--trace');
     if (config.disconnectVirtualDisplay === true) args.push('--disconnect-virtual-display');
     if (config.input === true) args.push('--input');
     activeStreamSerial = serial;
+    activeUsbDevice = attached;
+    activeHostReconnect = hostReconnect;
+    if (managedReconnect) managedReconnect.attempted = true;
     activeStreamDeviceName = '';
     activeHostConfig = { ...config, serial };
     latestStats = {};
     const options = hostOptions();
     const child = spawn(exe, args, { cwd: options.cwd, env: options.env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     hostProcess = child;
+    let automaticFailure = '';
+    let disconnected = false;
+    let established = false;
+    if (automaticDevice) sendToWindow('stream-event', { type: 'auto-mode', config });
     child.stdin.on('error', () => {});
     const rl = readline.createInterface({ input: child.stdout, terminal: false });
     rl.on('line', line => {
@@ -753,7 +949,10 @@ async function startHostProcess(config, resume = false) {
             const request = pendingSettings.get(name);
             if (request?.session === data.session && request.value === data[name]) request.finish(data.success === true);
         } else if (data.type === 'state') {
+            if (automaticDevice && data.status === 'error') automaticFailure ||= data.message;
+            if (data.status === 'disconnected') disconnected = true;
             if (data.status === 'streaming') {
+                established = true;
                 streamStatus = 'streaming';
                 data.trace = config.trace === true;
                 activeHostConfig.input = currentConfig.input = data.input;
@@ -814,13 +1013,16 @@ async function startHostProcess(config, resume = false) {
         finishPendingSettings();
         endReport();
         hostProcess = null;
+        if (managedReconnect && established && disconnected && config.autoReconnect !== false) {
+            managedReconnect.attempted = false;
+        }
         activeStreamSerial = '';
         activeStreamDeviceName = '';
         streamStatus = 'idle';
         latestStats = {};
         updateTrayMenu();
-        sendToWindow('stream-status', { status: code ? 'error' : 'stopped', code,
-            message: code ? t('Host 退出，代码 {code}', { code }) : undefined });
+        sendToWindow('stream-status', { status: code || automaticFailure ? 'error' : 'stopped', code,
+            message: automaticFailure || (code ? t('Host 退出，代码 {code}', { code }) : undefined) });
     });
     return { success: true };
 }
@@ -848,11 +1050,20 @@ async function stopHostProcess() {
 
 // Keep release preferences under a stable application profile.
 app.setName('ReDisplay 1.3');
+app.setAppUserModelId(startupName);
 const profileDirectory = path.join(app.getPath('appData'), 'ReDisplay-v1.2.0-demo');
 fs.mkdirSync(profileDirectory, { recursive: true });
 app.setPath('userData', profileDirectory);
 const managedAdbDirectory = path.join(profileDirectory, 'adb', 'platform-tools');
 const adbSelectionFile = path.join(profileDirectory, 'adb-selection.json');
+const automationFile = path.join(profileDirectory, 'usb-automation.json');
+try {
+    const prefs = JSON.parse(fs.readFileSync(automationFile, 'utf8'));
+    if (typeof prefs.serial === 'string') autoConnectSerial = prefs.serial;
+    autoConnectEnabled = Boolean(autoConnectSerial) && prefs.enabled !== false;
+} catch {
+    // Auto-connect is opt-in.
+}
 try {
     const stored = JSON.parse(fs.readFileSync(adbSelectionFile, 'utf8'));
     if (typeof stored?.path === 'string' && path.isAbsolute(stored.path)) selectedAdb = stored.path;
@@ -863,7 +1074,8 @@ const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
     app.quit();
 } else {
-    app.on('second-instance', () => {
+    app.on('second-instance', (event, argv) => {
+        if (argv.includes(startupArg)) return;
         if (mainWindow) {
             if (mainWindow.isMinimized()) mainWindow.restore();
             mainWindow.show();
@@ -872,7 +1084,7 @@ if (!gotTheLock) {
     });
 
     app.whenReady().then(() => {
-        createWindow();
+        createWindow(process.argv.includes(startupArg));
         createTray();
 
         powerMonitor.on('suspend', () => {
@@ -935,6 +1147,51 @@ if (!gotTheLock) {
         handle('get-devices', () => queryHost('--list-devices', 'devices'));
         handle('get-device-states', getDeviceStates);
         handle('get-adb-path', () => getAdbPath());
+        handle('get-app-version', () => version);
+        const loginSettings = () => ({ path: app.getPath('exe'), args: [startupArg] });
+        const startsAtLogin = () => {
+            const settings = loginSettings();
+            // Electron 44 parses the lookup path as a command line on Windows.
+            const state = app.getLoginItemSettings({ ...settings, path: '"' + settings.path + '"' });
+            return state.openAtLogin && state.launchItems.some(item =>
+                item.name === startupName && item.scope === 'user' && item.enabled);
+        };
+        handle('get-automation', () => ({
+            startsAtLogin: startsAtLogin(), autoConnectSerial, autoConnectEnabled, usbSerials: [...usbDevices.keys()],
+            measurements: [...usbMeasurements]
+        }));
+        handle('set-start-at-login', (event, enabled) => {
+            if (typeof enabled !== 'boolean' || process.defaultApp) throw new Error(t('请在发行包中设置登录启动。'));
+            app.setLoginItemSettings({ ...loginSettings(), name: startupName, openAtLogin: enabled });
+            if (startsAtLogin() !== enabled) throw new Error(t('Windows 未应用登录启动设置。'));
+            return enabled;
+        });
+        handle('set-auto-connect', (event, serial, enabled) => {
+            if (typeof serial !== 'string' || typeof enabled !== 'boolean' ||
+                (serial !== autoConnectSerial && !usbDevices.has(serial)) || (enabled && !serial)) {
+                throw new Error(t('请先在连接页选择已授权的 USB 设备'));
+            }
+            const temporary = automationFile + '.tmp';
+            fs.writeFileSync(temporary, JSON.stringify({ serial, enabled }), 'utf8');
+            fs.renameSync(temporary, automationFile);
+            if (serial !== autoConnectSerial || enabled !== autoConnectEnabled) {
+                const device = usbDevices.get(serial);
+                if (device) device.attempted = false;
+            }
+            autoConnectSerial = serial;
+            autoConnectEnabled = enabled;
+        });
+        handle('prioritize-usb-speed', async (event, serial, retry) => {
+            let device = usbDevices.get(serial);
+            if (!device) {
+                await pollUsbDevices();
+                device = usbDevices.get(serial);
+            }
+            if (!device) return;
+            for (const attached of usbDevices.values()) attached.selected = attached === device;
+            if (retry && !usbTests.has(serial) && usbMeasurements.get(serial)?.error) device.measured = false;
+            runUsbAutomation();
+        });
         handle('choose-adb-folder', () => changeAdb(false));
         handle('download-adb', () => changeAdb(true));
         handle('open-adb-download-page', () => shell.openExternal(platformToolsPage));
@@ -949,7 +1206,7 @@ if (!gotTheLock) {
         handle('check-client-installed', (event, serial) => checkClientInstalled(serial));
         handle('install-client-apk', (event, serial) => installClientApk(serial));
         handle('detect-device-specs', (event, serial) => detectDeviceSpecs(serial));
-        handle('test-usb-speed', (event, serial) => testUsbSpeed(serial));
+        handle('test-usb-speed', (event, serial) => measureUsb(serial));
 
         // Driver & Windows Settings
         handle('get-driver-info', getDriverInfo);
@@ -958,6 +1215,8 @@ if (!gotTheLock) {
             exec('start ms-settings:display');
             return true;
         });
+        void pollUsbDevices();
+        setInterval(pollUsbDevices, 2000).unref();
     });
 
     app.on('before-quit', event => {

@@ -2,14 +2,18 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <cfgmgr32.h>
+#include <cwchar>
 #include <timeapi.h>
 #include <dxgi.h>
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <iostream>
+#include <optional>
 #include <set>
 #include <tuple>
 #include <iomanip>
@@ -30,6 +34,7 @@
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "winmm.lib")
+#pragma comment(lib, "cfgmgr32.lib")
 
 using namespace std::chrono;
 using namespace std::chrono_literals;
@@ -148,7 +153,34 @@ static void PrintDevices() {
     std::cout << "]}" << std::endl;
 }
 
+static void PrintUsbSerials() {
+    constexpr ULONG flags = CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT;
+    std::set<std::wstring> serials;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        ULONG size{};
+        if (CM_Get_Device_ID_List_SizeW(&size, L"USB", flags) != CR_SUCCESS || !size) break;
+        std::vector<wchar_t> ids(size);
+        const auto result = CM_Get_Device_ID_ListW(L"USB", ids.data(), size, flags);
+        if (result == CR_BUFFER_SMALL) continue;
+        if (result != CR_SUCCESS) break;
+        for (const auto* id = ids.data(); *id; id += std::wcslen(id) + 1) {
+            const std::wstring_view device(id);
+            if (device.starts_with(L"USB\\VID_")) serials.emplace(device.substr(device.rfind(L'\\') + 1));
+        }
+        break;
+    }
+    std::cout << "{\"serials\":[";
+    bool first = true;
+    for (const auto& serial : serials) {
+        if (!first) std::cout << ',';
+        first = false;
+        std::cout << '"' << EscapeJson(WStringToUtf8(serial)) << '"';
+    }
+    std::cout << "]}" << std::endl;
+}
+
 struct Settings {
+    bool matchVirtualMode = false;
     int width = 1752;
     int height = 2800;
     int fps = 180;
@@ -197,6 +229,7 @@ static bool LoadSettings(int argc, char* argv[], Settings& config) {
         if (arg == "--trace") { config.trace = true; continue; }
         if (arg == "--disconnect-virtual-display") { config.disconnectVirtualDisplay = true; continue; }
         if (arg == "--no-reconnect") { config.reconnect = false; continue; }
+        if (arg == "--match-virtual-mode") { config.matchVirtualMode = true; continue; }
         if (i <= 3 && !arg.starts_with("--")) {
             int& field = (i == 1) ? config.display : (i == 2) ? config.fps : config.bitrate;
             if (!ReadInteger(arg, field)) return false;
@@ -267,7 +300,16 @@ struct VirtualDisplaySession {
 
 static DisplayInfo ConfigureDisplay(const Settings& config, DisplayModeRestore& restore, VirtualDisplaySession& session) {
     DisplayInfo display{};
-    if (config.displayName.empty() && config.display >= 0) {
+    if (config.matchVirtualMode) {
+        for (const auto& candidate : DisplayManager::EnumerateDisplays(true)) {
+            if (!candidate.isVirtual) continue;
+            if (candidate.hMonitor) {
+                display = candidate;
+                break;
+            }
+            if (display.managedId.empty()) display = candidate;
+        }
+    } else if (config.displayName.empty() && config.display >= 0) {
         display = DisplayManager::PickTargetDisplay(config.display, config.width, config.height);
     } else {
         for (const auto& candidate : DisplayManager::EnumerateDisplays(true)) {
@@ -302,30 +344,61 @@ static DisplayInfo ConfigureDisplay(const Settings& config, DisplayModeRestore& 
     if (!display.hMonitor || !display.isVirtual) return display;
 
     const int requested = config.fps > 0 ? config.fps : display.fps;
+    int targetWidth = config.width;
+    int targetHeight = config.height;
+    const auto modes = GetVirtualModes(display);
+    if (config.matchVirtualMode) {
+        const double aspect = static_cast<double>(config.width) / config.height;
+        const auto pixels = static_cast<long long>(config.width) * config.height;
+        std::optional<std::tuple<double, long long, DWORD, DWORD>> closest;
+        for (const auto& [width, height, rate] : modes) {
+            if ((width >= height) != (config.width >= config.height)) continue;
+            const auto area = static_cast<long long>(width) * height;
+            if (area > pixels) continue;
+            const auto candidate = std::make_tuple(
+                std::abs(std::log((static_cast<double>(width) / height) / aspect)),
+                pixels - area, width, height);
+            if (!closest || candidate < *closest) closest = candidate;
+        }
+        if (closest) {
+            targetWidth = static_cast<int>(std::get<2>(*closest));
+            targetHeight = static_cast<int>(std::get<3>(*closest));
+        }
+    }
     int modeFps = 0;
     int firstModeFps = 0;
-    for (const auto& [width, height, rate] : GetVirtualModes(display)) {
-        if (width != static_cast<DWORD>(config.width) || height != static_cast<DWORD>(config.height)) continue;
+    for (const auto& [width, height, rate] : modes) {
+        if (width != static_cast<DWORD>(targetWidth) || height != static_cast<DWORD>(targetHeight)) continue;
         if (!firstModeFps) firstModeFps = rate;
         if (rate <= static_cast<DWORD>(requested)) modeFps = rate;
     }
     if (!modeFps) modeFps = firstModeFps;
     if (!modeFps) {
+        if (config.matchVirtualMode) {
+            ReportState(config.gui, "error", "No virtual display mode matches the Android screen orientation. Run Fit device before using auto-connect.");
+            return {};
+        }
         ReportState(config.gui, "mode_warning", "The requested resolution is unavailable. Using the current Windows mode.");
         return display;
     }
-    if (modeFps == display.fps && config.width == display.width && config.height == display.height) return display;
+    if (modeFps == display.fps && targetWidth == display.width && targetHeight == display.height) return display;
 
     DEVMODEW mode{};
     mode.dmSize = sizeof(mode);
-    if (!EnumDisplaySettingsW(display.deviceName.c_str(), ENUM_CURRENT_SETTINGS, &mode)) return display;
+    if (!EnumDisplaySettingsW(display.deviceName.c_str(), ENUM_CURRENT_SETTINGS, &mode)) {
+        return config.matchVirtualMode ? DisplayInfo{} : display;
+    }
     restore.original = mode;
-    mode.dmPelsWidth = config.width;
-    mode.dmPelsHeight = config.height;
+    mode.dmPelsWidth = targetWidth;
+    mode.dmPelsHeight = targetHeight;
     mode.dmDisplayFrequency = modeFps;
     mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
     const LONG result = ChangeDisplaySettingsExW(display.deviceName.c_str(), &mode, nullptr, 0, nullptr);
     if (result != DISP_CHANGE_SUCCESSFUL) {
+        if (config.matchVirtualMode && (display.width != targetWidth || display.height != targetHeight)) {
+            ReportState(config.gui, "error", "Windows could not apply the virtual display mode for auto-connect (" + std::to_string(result) + ")");
+            return {};
+        }
         ReportState(config.gui, "mode_warning", "Display mode change rejected (" + std::to_string(result) +
                     "). Streaming with current Windows mode.");
         return display;
@@ -333,8 +406,14 @@ static DisplayInfo ConfigureDisplay(const Settings& config, DisplayModeRestore& 
     restore.device = display.deviceName;
     restore.applied = mode;
     restore.gui = config.gui;
-    for (const auto& updated : DisplayManager::EnumerateDisplays()) {
-        if (updated.deviceName == display.deviceName) return updated;
+    const int attempts = config.matchVirtualMode ? 20 : 1;
+    for (int attempt = 0; attempt < attempts && g_running; ++attempt) {
+        for (const auto& updated : DisplayManager::EnumerateDisplays()) {
+            if (updated.deviceName != display.deviceName) continue;
+            if (!config.matchVirtualMode ||
+                (updated.width == targetWidth && updated.height == targetHeight && updated.fps == modeFps)) return updated;
+        }
+        if (attempt + 1 < attempts) std::this_thread::sleep_for(50ms);
     }
     return {};
 }
@@ -606,7 +685,7 @@ static void Stream(AdbManager& adb, const AdbDevice& android, Settings& config, 
     }
     const int requestedFps = config.fps > 0 ? config.fps : display.fps;
     // WGC can deliver at the compositor cadence even when an existing VDD advertises a lower mode.
-    const int fps = display.isVirtual ? requestedFps : std::min(requestedFps, display.fps);
+    const int fps = display.isVirtual && !config.matchVirtualMode ? requestedFps : std::min(requestedFps, display.fps);
     auto device = CreateEncodeDevice();
     if (!device) {
         ReportState(config.gui, "error", "Could not create a D3D11 device on an NVIDIA adapter");
@@ -847,6 +926,7 @@ int main(int argc, char* argv[]) {
         const std::string_view arg = argv[i];
         if (arg == "--list-displays") { PrintDisplays(); return 0; }
         if (arg == "--list-devices") { PrintDevices(); return 0; }
+        if (arg == "--list-usb-serials") { PrintUsbSerials(); return 0; }
         if (arg == "--driver-info") {
             const auto driver = DisplayManager::GetVddDriverInfo();
             std::cout << "{\"present\":" << (driver.present ? "true" : "false")
@@ -858,7 +938,7 @@ int main(int argc, char* argv[]) {
             std::cout << (DisplayManager::IsVddDriverInstalled() ? "true" : "false") << std::endl;
             return 0;
         }
-        if (arg == "--version") { std::cout << "ReDisplay Host 1.3.4\n"; return 0; }
+        if (arg == "--version") { std::cout << "ReDisplay Host 1.3.5\n"; return 0; }
         if (arg == "--gui") config.gui = true;
     }
     if (!LoadSettings(argc, argv, config)) {

@@ -23,6 +23,15 @@
 
 ReDisplay 是一套开源、全链路硬件加速的超低延迟有线副屏拓展系统。基于高速 USB 3.2 Type-C 线缆，将安卓设备无缝接入 Windows ，作为原生高刷新率副屏。
 
+## V1.3.5
+
+- Windows x64 提供安装版和便携版。安装版面向当前用户，提供开始菜单和 Windows 卸载入口。
+- 设置页可开启 Windows 登录时启动，应用随登录进入托盘。
+- 已授权的 USB ADB 设备接入后，控制中心自动测试 ADB 文件传输吞吐。诊断页显示实测吞吐、测试时间和当前串流码率。
+- 无头使用时，在「设置」底部的「默认投屏设备」下拉框选择已授权的 USB 设备，再开启「插入设备后自动投屏」。关闭开关后会保留所选设备。需提前配置 ADB、虚拟显示驱动并安装 Android 客户端。每次自动投屏会读取设备当前方向、分辨率及可用刷新率，再选择兼容的 Windows 虚拟屏模式。
+
+Windows GUI 和 Host 更新至 1.3.5，继续使用正式版已签名的 Android 1.3.4。
+
 ## 🎉 版本更新 V1.3.4
 
 ### 与 V1.3.2 相比
@@ -78,7 +87,7 @@ ReDisplay 是一套开源、全链路硬件加速的超低延迟有线副屏拓�
 >需要 [Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools)
 
 ### 2. 启动服务
-- 解压 `ReDisplay-v1.3.4-Win64.zip`，运行 `ReDisplay.exe` 打开控制中心。
+- 运行 `ReDisplay-v1.3.5-Setup-Win64.exe` 安装，或解压 `ReDisplay-v1.3.5-Win64.zip` 后运行 `ReDisplay.exe`。
 - 首次运行服务可能需要提升的管理员身份以**安装或更新 Android 应用/安装虚拟屏幕驱动**
 - 首次使用可于「连接 → 设置 ADB → 同意并下载」从 Google 下载最新Android SDK Platform-Tools，也可自行配置或选择含 adb.exe 的 platform-tools 文件夹。
 
