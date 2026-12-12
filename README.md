@@ -23,7 +23,14 @@
 
 ReDisplay 是一套开源、全链路硬件加速的超低延迟有线副屏拓展系统。基于高速 USB 3.2 Type-C 线缆，将安卓设备无缝接入 Windows ，作为原生高刷新率副屏。
 
-## 🎉 版本维护 V1.3.5
+## 🎉 版本维护 V1.3.6
+
+### 与 V1.3.5 相比
+
+- **修复开机连接**：修复了开机时异常占用ADB导致连接失败的问题，现在终端插入 USB 并随电脑重启时，将为 ADB 首次扫描预留最多 15 秒。
+- **减少重复查询**：修复了重复轮询的问题，现在连接页、后台轮询与串流启动将共用正在进行的设备扫描。
+- **精确连接状态**：修复了连接状态问题
+- **优化性能诊断**：完善了逐帧追踪的日志格式。
 
 ### 与 V1.3.4 相比
 
@@ -33,7 +40,8 @@ ReDisplay 是一套开源、全链路硬件加速的超低延迟有线副屏拓�
 - **自动速率测试**：已授权设备接入后将自动测试线材速率。
 - **多样安装方式**：提供安装程序与便携版压缩包。
 - 修复已知问题
-> 「无头主机支持」功能需要预先配置 ADB、虚拟显示驱动、安装 Android 客户端）
+
+> 使用「无头主机支持」功能前，请先配置 ADB 和虚拟显示驱动，并安装 Android 客户端。
 
 ### 与 V1.3.2 相比
 
@@ -90,7 +98,7 @@ ReDisplay 是一套开源、全链路硬件加速的超低延迟有线副屏拓�
 >需要 [Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools)
 
 ### 2. 启动服务
-- 运行 `ReDisplay-v1.3.5-Setup-Win64.exe` 安装，或解压 `ReDisplay-v1.3.5-Win64.zip` 后运行 `ReDisplay.exe`。
+- 运行 `ReDisplay-v1.3.6-Setup-Win64.exe` 安装，或解压 `ReDisplay-v1.3.6-Win64.zip` 后运行 `ReDisplay.exe`。
 - 首次运行服务可能需要提升的管理员身份以**安装或更新 Android 应用/安装虚拟屏幕驱动**
 - 首次使用可于「连接 → 设置 ADB → 同意并下载」从 Google 下载最新Android SDK Platform-Tools，也可自行配置或选择含 adb.exe 的 platform-tools 文件夹。
 

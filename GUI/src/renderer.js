@@ -134,6 +134,7 @@
     let displays = [];
     let deviceProbe = 0;
     let adbPath;
+    let adbError = '';
     let adbBusy = false;
     let deviceLoading = false;
     let driverInfo;
@@ -238,7 +239,7 @@
         renderRecommendation();
     }
 
-    async function loadDevices() {
+    async function loadDevices(passive = false) {
         if (deviceLoading) {
             refreshDevicesAgain = true;
             return;
@@ -253,7 +254,9 @@
             const priorDevice = devices.find(d => d.serial === previous);
             adbPath = await api.getAdbPath();
             renderAdbStatus();
-            devices = adbPath ? await api.getDevices() : [];
+            const result = adbPath ? await api.getDeviceSnapshot(passive) : { devices: [] };
+            adbError = result.error || '';
+            devices = result.devices;
             if (serviceActive && priorDevice && !devices.some(d => d.serial === previous)) {
                 devices = [...devices, { ...priorDevice, waiting: true }];
             }
@@ -270,14 +273,14 @@
                 appendLog(t('发现 {count} 台 Android 设备。', { count: devices.length }));
             } else {
                 controls.device.add(optionWithLabel(() => t('未找到已授权设备'), ''));
-                appendLog(t('未找到已授权的 Android 设备。'), 'warn');
+                if (adbError) appendLog(t('ADB 检查失败 · {error}', result), 'error');
+                else appendLog(t('未找到已授权的 Android 设备。'), 'warn');
             }
             prioritizeUsbSpeed(controls.device.value);
             await inspectDevice(controls.device.value);
             if (!preferred && !adbPath) {
                 showText('device-hint', '请先在下方设置 ADB，再连接 Android 设备。');
             } else if (!preferred) {
-                const result = await api.getDeviceStates();
                 const message = result.error ? 'ADB 检查失败 · {error}'
                     : result.states.includes('unauthorized') ? '请在 Android 上允许 USB 调试。'
                     : result.states.includes('offline') ? 'ADB 设备离线，请重新连接 USB。'
@@ -294,7 +297,7 @@
             renderAutoConnect();
             if (refreshDevicesAgain) {
                 refreshDevicesAgain = false;
-                void loadDevices();
+                void loadDevices(true);
             }
         }
     }
@@ -304,13 +307,15 @@
         inspectDevice(controls.device.value);
         settingsChanged();
     });
-    $('btn-refresh-devices').addEventListener('click', loadDevices);
+    $('btn-refresh-devices').addEventListener('click', () => loadDevices());
 
     function renderAdbStatus() {
-        if (adbPath === undefined) showText('val-adb', '检查中…');
+        const checking = adbPath === undefined || deviceLoading;
+        if (checking) showText('val-adb', '检查中…');
+        else if (adbError) showText('val-adb', '检查失败');
         else showText('val-adb', adbPath ? '已就绪' : '未找到 ADB');
-        $('dot-adb').dataset.state = adbPath ? 'ready' : adbPath === '' ? 'warning' : '';
-        $('val-adb').title = adbPath || '';
+        $('dot-adb').dataset.state = checking ? '' : adbPath && !adbError ? 'ready' : 'warning';
+        $('val-adb').title = checking ? '' : adbError || adbPath || '';
         showText('adb-location', adbPath ? '{path}' : '未找到 ADB', { path: adbPath });
         for (const id of ['btn-adb-folder', 'btn-adb-download']) {
             $(id).disabled = adbBusy || deviceLoading || serviceActive || stopping || driverBusy;
@@ -1421,7 +1426,7 @@
     });
     api.onUsbDevicesChanged(() => {
         void refreshAutomation();
-        void loadDevices();
+        void loadDevices(true);
     });
 
     const disconnectVirtualDisplay = $('switch-disconnect-virtual-display');
@@ -1463,7 +1468,7 @@
     renderPendingSettings();
     appendLog(t('控制中心已就绪。'));
     renderDisplay();
-    loadDevices();
+    loadDevices(true);
     loadDisplays();
     void refreshAutomation();
     void api.getAppVersion().then(version => {

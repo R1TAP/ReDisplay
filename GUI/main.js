@@ -2,6 +2,8 @@ const { app, BrowserWindow, ipcMain, Tray, Menu, dialog, powerMonitor, shell } =
 const path = require('path');
 const os = require('os');
 const { findAdb, resolveAdbFolder, validateAdb, installPlatformTools, platformToolsPage } = require('./adb-tools');
+const { createDiscovery, usbCandidates } = require('./discovery');
+const discover = createDiscovery();
 const profiles = require('./profiles');
 const { summarizeTrace, parseLayerLatency, summarizePresentation } = require('./telemetry');
 const { version, clientVersion = version } = require('./package.json');
@@ -52,8 +54,10 @@ const pendingSettings = new Map();
 const usbDevices = new Map();
 const usbMeasurements = new Map();
 const usbTests = new Map();
-let usbPollRunning = false;
+let usbPoll;
 let watchedAdb = '';
+let failedDiscovery = '';
+let nextUsbPoll = 0;
 let autoConnectSerial = '';
 let autoConnectEnabled = false;
 let automaticBenchmark = false;
@@ -364,15 +368,9 @@ function readAdbTransportSnapshot(adb) {
 }
 
 async function readUsbDevices(adb) {
-    const { stdout } = await runAdb('', ['devices', '-l'], 3000);
-    const devices = stdout.split(/\r?\n/).map(line => line.match(/^(\S+)\s+device\s+(.*)$/))
-        .filter(Boolean).map(([, serial, details]) => ({
-            serial,
-            transport: details.match(/\btransport_id:(\d+)\b/)?.[1],
-            usb: /(?:^|\s)usb:\S+/.test(details)
-        }));
-    // The Windows ADB backend can omit USB addresses, including on older Platform-Tools.
-    const candidates = devices.filter(device => !device.usb && !/:\d+$|\.local\.?$|\._tcp\.?$|^emulator-/.test(device.serial));
+    const snapshot = await discover(adb);
+    const devices = usbCandidates(snapshot.devices, watchedAdb === adb ? usbDevices : null);
+    const candidates = devices.filter(device => !device.usb);
     if (candidates.length) {
         const attached = new Set((await queryHost('--list-usb-serials', 'serials')).map(serial => serial.toUpperCase()));
         for (const device of candidates) device.usb = attached.has(device.serial.toUpperCase());
@@ -398,16 +396,21 @@ async function readUsbDevices(adb) {
     return devices.filter(device => device.usb);
 }
 
-async function pollUsbDevices() {
-    if (usbPollRunning || adbChanging || quitRequested) return;
-    usbPollRunning = true;
+function pollUsbDevices() {
+    if (adbChanging || quitRequested) return;
+    return usbPoll ??= updateUsbDevices().finally(() => { usbPoll = undefined; });
+}
+
+async function updateUsbDevices() {
+    const adb = getAdbPath();
     try {
-        const adb = getAdbPath();
+        if (adb && adb === failedDiscovery && performance.now() < nextUsbPoll) return;
         const devices = adb ? await readUsbDevices(adb) : [];
         if (quitRequested || adbChanging || adb !== getAdbPath()) return;
         const seen = new Map(devices.map(device => [device.serial, device.transport]));
         const adbChanged = watchedAdb !== adb;
-        let changed = adbChanged;
+        let changed = adbChanged || Boolean(failedDiscovery);
+        failedDiscovery = '';
         for (const [serial, device] of usbDevices) {
             if (!adbChanged && seen.has(serial) && seen.get(serial) === device.transport) continue;
             usbDevices.delete(serial);
@@ -423,10 +426,13 @@ async function pollUsbDevices() {
         if (changed) sendToWindow('usb-devices-changed');
         watchedAdb = adb;
     } catch {
-        // A failed enumeration does not imply that every device was disconnected.
+        // Preserve attachment state, but refresh the UI on recovery even when
+        // the same serial and transport return. Explicit refresh bypasses backoff.
+        if (!quitRequested && adb && adb === getAdbPath()) {
+            failedDiscovery = adb;
+            nextUsbPoll = performance.now() + 5000;
+        }
         return;
-    } finally {
-        usbPollRunning = false;
     }
     runUsbAutomation();
 }
@@ -510,14 +516,16 @@ async function queryHost(arg, key) {
     }
 }
 
-async function getDeviceStates() {
+async function getDeviceSnapshot(passive = false) {
+    const adb = getAdbPath();
+    if (!adb) return { devices: [], states: [], error: t('未找到 ADB') };
     try {
-        const { stdout } = await runAdb('', ['devices', '-l']);
-        const states = stdout.split(/\r?\n/).map(line => line.match(/^\S+\s+(device|unauthorized|offline)\b/))
-            .filter(Boolean).map(match => match[1]);
-        return { states };
+        const snapshot = await discover(adb, passive);
+        if (adb === getAdbPath()) return snapshot;
+        return { devices: [], states: [], error: t('正在配置 ADB，请稍后再启动。') };
     } catch (error) {
-        return { states: [], error: error.stderr?.trim() || error.message };
+        if (adb === getAdbPath()) failedDiscovery = adb;
+        return { devices: [], states: [], error: error.stderr?.trim() || error.message };
     }
 }
 
@@ -632,7 +640,7 @@ async function manageDriver(action, selectedSerial) {
     try {
         let native = null;
         if (action !== 'uninstall') {
-            const devices = await queryHost('--list-devices', 'devices');
+            const { devices } = await getDeviceSnapshot();
             const device = selectedSerial ? devices.find(d => d.serial === selectedSerial)
                 : devices.find(d => d.is_tablet) || devices[0];
             if (device) {
@@ -845,12 +853,13 @@ async function startHostProcess(config, resume = false, automaticDevice) {
     if (!fs.existsSync(exe)) return failed(t('未找到 Host，请构建 Host 或运行完整发行包。'));
     if (!getAdbPath()) return failed(t('未找到 ADB，请在连接页设置。'));
 
-    const devices = config.serial ? [] : await queryHost('--list-devices', 'devices');
+    // Explicit selection and resume must also join any pending daemon startup.
+    const detected = await getDeviceSnapshot();
+    const { devices } = detected;
     if (id !== requestId || quitRequested) return { success: false, cancelled: true };
+    if (detected.error) return failed(t('ADB 检查失败 · {error}', { error: detected.error }));
     const serial = config.serial || (devices.find(d => d.is_tablet) || devices[0])?.serial;
     if (!serial) {
-        const detected = await getDeviceStates();
-        if (detected.error) return failed(t('ADB 检查失败 · {error}', { error: detected.error }));
         if (detected.states.includes('unauthorized')) return failed(t('请在 Android 上允许 USB 调试。'));
         if (detected.states.includes('offline')) return failed(t('ADB 设备离线，请重新连接 USB。'));
         return failed(t('请连接并授权 Android 设备，然后刷新设备列表。'));
@@ -1144,8 +1153,7 @@ if (!gotTheLock) {
         handle('get-service-status', () => ({ running: !!hostProcess }));
 
         handle('get-displays', () => queryHost('--list-displays', 'displays'));
-        handle('get-devices', () => queryHost('--list-devices', 'devices'));
-        handle('get-device-states', getDeviceStates);
+        handle('get-device-snapshot', (event, passive) => getDeviceSnapshot(passive === true));
         handle('get-adb-path', () => getAdbPath());
         handle('get-app-version', () => version);
         const loginSettings = () => ({ path: app.getPath('exe'), args: [startupArg] });

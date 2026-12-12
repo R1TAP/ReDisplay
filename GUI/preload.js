@@ -18,8 +18,7 @@ contextBridge.exposeInMainWorld('api', {
     getServiceStatus: () => ipcRenderer.invoke('get-service-status'),
 
     // Detection & Hardware
-    getDevices: () => ipcRenderer.invoke('get-devices'),
-    getDeviceStates: () => ipcRenderer.invoke('get-device-states'),
+    getDeviceSnapshot: passive => ipcRenderer.invoke('get-device-snapshot', passive),
     getAdbPath: () => ipcRenderer.invoke('get-adb-path'),
     chooseAdbFolder: () => ipcRenderer.invoke('choose-adb-folder'),
     downloadAdb: () => ipcRenderer.invoke('download-adb'),

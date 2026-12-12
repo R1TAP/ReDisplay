@@ -44,7 +44,7 @@ bool AdbManager::FindAdbPath() {
     return false;
 }
 
-bool AdbManager::ExecuteCommand(const std::string& cmd, std::string& output) {
+bool AdbManager::ExecuteCommand(const std::string& cmd, std::string& output, unsigned timeoutMs) {
     if (m_adbPath.empty()) return false;
 
     const std::wstring command = L"\"" + m_adbPath + L"\" " + std::wstring(cmd.begin(), cmd.end());
@@ -89,7 +89,7 @@ bool AdbManager::ExecuteCommand(const std::string& cmd, std::string& output) {
     }
 
     CloseHandle(process.hThread);
-    const ULONGLONG deadline = GetTickCount64() + 5000;
+    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
     bool timedOut = false;
     for (;;) {
         DWORD available = 0;
@@ -123,7 +123,9 @@ bool AdbManager::ExecuteCommand(const std::string& cmd, std::string& output) {
 std::vector<AdbDevice> AdbManager::GetDevices() {
     std::vector<AdbDevice> devices;
     std::string output;
-    if (!ExecuteCommand("devices -l", output)) return devices;
+    // Enumeration can launch the daemon and wait for the initial Windows USB scan.
+    // Keep this in sync with GUI/discovery.js, including standalone Host reconnects.
+    if (!ExecuteCommand("devices -l", output, 15000)) return devices;
     std::istringstream stream(output);
     std::string line;
 

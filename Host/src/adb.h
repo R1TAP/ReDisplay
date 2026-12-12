@@ -23,5 +23,5 @@ public:
 
 private:
     std::wstring m_adbPath;
-    bool ExecuteCommand(const std::string& cmd, std::string& output);
+    bool ExecuteCommand(const std::string& cmd, std::string& output, unsigned timeoutMs = 5000);
 };

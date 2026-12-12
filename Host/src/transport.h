@@ -69,6 +69,7 @@ public:
     AsyncNetworkSender(SOCKET socket, size_t queueLimit, bool trace = false)
         : m_socket(socket), m_queueLimit(queueLimit), m_trace(trace) {
         m_payloadPool.reserve(8);
+        if (trace) m_stats.trace.reserve(256);
     }
     ~AsyncNetworkSender() { Stop(); }
 
@@ -120,16 +121,18 @@ public:
         }
     }
 
-    NetworkStats TakeStats() {
+    // Alternate two trace buffers. Keep allocation and trace serialization off the sender lock.
+    void TakeStats(NetworkStats& snapshot) {
+        auto spare = std::move(snapshot.trace);
+        spare.clear();
         std::lock_guard lock(m_mutex);
         m_stats.dropped = m_dropped;
         m_stats.queueDepth = m_queue.size();
-        auto snapshot = std::move(m_stats);
-        m_stats = {};
+        snapshot = std::exchange(m_stats, {});
+        m_stats.trace = std::move(spare);
         m_stats.frames = snapshot.frames;
         m_stats.bytes = snapshot.bytes;
         m_stats.queuePeak = snapshot.queueDepth;
-        return snapshot;
     }
 
     std::atomic<bool> alive{ true };

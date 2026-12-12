@@ -818,11 +818,12 @@ static void Stream(AdbManager& adb, const AdbDevice& android, Settings& config, 
         std::cout << "[Streaming] " << width << 'x' << height << " @" << fps << " Hz" << std::endl;
     }
 
+    NetworkStats network;
+    if (config.trace) network.trace.reserve(256);
     auto lastTime = steady_clock::now();
     uint64_t lastSent = 0, lastBytes = 0, lastArrived = 0;
     uint64_t lastCpu = ProcessCpuUs();
     while (g_running && sender.alive && capture.IsHealthy() && encodeHealthy && control.Poll(sock.value)) {
-        const auto now = steady_clock::now();
         if (std::exchange(control.inputModeConfirmed, false)) {
             std::cout << "{\"type\":\"input_result\",\"session\":" << sessionNumber
                       << ",\"input\":" << (config.input ? "true" : "false") << ",\"success\":true}" << std::endl;
@@ -844,10 +845,11 @@ static void Stream(AdbManager& adb, const AdbDevice& android, Settings& config, 
             std::cout << "{\"type\":\"bitrate_result\",\"session\":" << sessionNumber
                       << ",\"bitrate\":" << mbps << ",\"success\":" << (success ? "true" : "false") << '}' << std::endl;
         }
+        const auto now = steady_clock::now();
         if (now - lastTime < 500ms) continue;
 
         const double elapsed = duration<double>(now - lastTime).count();
-        const auto network = sender.TakeStats();
+        sender.TakeStats(network);
         const auto sent = network.frames;
         const auto bytes = network.bytes;
         const auto arrived = capture.GetArrivedFrameCount();
@@ -938,7 +940,7 @@ int main(int argc, char* argv[]) {
             std::cout << (DisplayManager::IsVddDriverInstalled() ? "true" : "false") << std::endl;
             return 0;
         }
-        if (arg == "--version") { std::cout << "ReDisplay Host 1.3.5\n"; return 0; }
+        if (arg == "--version") { std::cout << "ReDisplay Host 1.3.6\n"; return 0; }
         if (arg == "--gui") config.gui = true;
     }
     if (!LoadSettings(argc, argv, config)) {

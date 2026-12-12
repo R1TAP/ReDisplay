@@ -29,6 +29,10 @@
 node_modules/
 .gradle/
 build/
+!/Build/
+/Build/*
+!/Build/package.ps1
+!/Build/installer.nsi
 *.apk
 *.aab
 *.idsig

@@ -115,7 +115,7 @@ bool NvEncoderD3D11::Initialize(ID3D11Device* pDevice, int width, int height, in
     initParams.maxEncodeWidth = m_width;
     initParams.maxEncodeHeight = m_height;
 
-    std::cout << "[Stage 3 NVENC Param] frameRateNum=" << initParams.frameRateNum
+    std::clog << "[NVENC] frameRateNum=" << initParams.frameRateNum
               << ", frameRateDen=" << initParams.frameRateDen
               << ", gopLength=INF, maxRef=1"
               << ", resolution=" << initParams.encodeWidth << "x" << initParams.encodeHeight
@@ -144,7 +144,7 @@ bool NvEncoderD3D11::Initialize(ID3D11Device* pDevice, int width, int height, in
     m_init = initParams;
     m_init.encodeConfig = &m_config;
     m_initialized = true;
-    std::cout << "[NVENC] Ultra-low latency encoder initialized ("
+    std::clog << "[NVENC] Ultra-low latency encoder initialized ("
               << m_width << "x" << m_height << " @" << m_fps << "Hz, "
               << m_bitrateMbps << " Mbps CBR)" << std::endl;
     return true;
