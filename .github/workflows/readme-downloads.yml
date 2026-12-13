@@ -1,0 +1,68 @@
+name: Update README downloads
+
+on:
+  release:
+    types: [published, released, edited]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: readme-downloads
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: github.repository == 'R1TAP/ReDisplay'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const repo = context.repo
+            const branch = context.payload.repository.default_branch
+            const path = 'README.md'
+            const api = github.rest.repos
+            // Always resolve Latest. Editing an older release must not roll back the links.
+            let urls
+            for (let attempt = 0; attempt < 10; attempt++) {
+              const { data: release } = await api.getLatestRelease(repo)
+              const version = /^v?(\d+\.\d+\.\d+)$/i.exec(release.tag_name)?.[1]
+              if (!version || release.draft || release.prerelease) {
+                throw new Error('Expected a stable x.y.z release, got ' + release.tag_name)
+              }
+              const prefix = 'ReDisplay-v' + version
+              const files = [prefix + '-Setup-Win64.exe', prefix + '-Win64.zip']
+              const ready = release.assets.filter(a => a.state === 'uploaded' && a.size > 0)
+              urls = files.map(name => ready.find(a => a.name === name)?.browser_download_url)
+              if (urls.every(Boolean)) break
+              if (attempt === 9) {
+                throw new Error('Missing ' + files.filter((_, i) => !urls[i]).join(', ') +
+                  '. Upload the assets and rerun this workflow.')
+              }
+              await new Promise(resolve => setTimeout(resolve, 20000))
+            }
+
+            const { data: file } = await api.getContent({ ...repo, path, ref: branch })
+            const original = Buffer.from(file.content, 'base64').toString('utf8')
+            const end = original.indexOf('</div>')
+            if (end < 0) throw new Error('README banner not found')
+            let banner = original.slice(0, end)
+            for (const [i, key] of ['setup', 'zip'].entries()) {
+              const target = new RegExp('href="[^"]+"(?=><picture><source [^>]*srcset="assets/readme/amber-' + key + '\\.svg")', 'g')
+              if (banner.match(target)?.length !== 1) throw new Error('Check README button: ' + key)
+              banner = banner.replace(target, () => 'href="' + urls[i] + '"')
+            }
+            const updated = banner + original.slice(end)
+            if (updated === original) {
+              core.info('Both download links are already current.')
+              return
+            }
+            // The blob SHA protects concurrent README edits.
+            await api.createOrUpdateFileContents({
+              ...repo, path, branch, sha: file.sha,
+              message: 'docs: sync ReDisplay downloads with the latest release',
+              content: Buffer.from(updated).toString('base64')
+            })

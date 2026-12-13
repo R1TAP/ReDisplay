@@ -1,27 +1,51 @@
-<p align="center">
-  <b>ReDisplay</b>
-</p>
+<div><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/amber-hero.svg"><img width="100%" align="top" alt="ReDisplay · 轻巧易用，一线畅联 · 一根 USB 线，将安卓平板变为 Windows 高刷副屏" src="assets/readme/paper-hero.svg"></picture><br><a href="https://github.com/R1TAP/ReDisplay/releases/download/V1.3.6/ReDisplay-v1.3.6-Setup-Win64.exe"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/amber-setup.svg"><img width="32%" align="top" alt="下载安装包" src="assets/readme/paper-setup.svg"></picture></a><a href="https://github.com/R1TAP/ReDisplay/releases/download/V1.3.6/ReDisplay-v1.3.6-Win64.zip"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/amber-zip.svg"><img width="30%" align="top" alt="便携版 ZIP" src="assets/readme/paper-zip.svg"></picture></a><a href="https://github.com/R1TAP/ReDisplay/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/amber-release.svg"><img width="38%" align="top" alt="最新发行说明" src="assets/readme/paper-release.svg"></picture></a><br><a href="https://www.bilibili.com/video/BV1FB1vzPEbJ"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/amber-bili.svg"><img width="50%" align="top" alt="哔哩哔哩演示" src="assets/readme/paper-bili.svg"></picture></a><a href="https://www.youtube.com/watch?v=YF56zxihkGw"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/amber-yt.svg"><img width="50%" align="top" alt="YouTube 演示" src="assets/readme/paper-yt.svg"></picture></a></div>
 
-<p align="center">
-  <img src="GUI/assets/icon.png" width="128" height="128" alt="ReDisplay Logo" />
-</p>
+## 🕹️ ReDisplay 有什么用？
 
-<p align="center">
-  <b>轻巧易用，一线畅联</b>
-</p>
-<p align="center">
-  <b>基于 IddCx + NVENC 的 Windows 低延迟高刷 Android 副屏</b>
-</p>
+### 工作区不够大？窗口总是互相遮挡？
+-  **轻松的将你的工作区扩展到设备上**，用你的新副屏浏览文件，关注消息，或者干脆挂着歌词放松一下，**ReDisplay** 随时为你扩展工作区，提升你的工作效率。
+### 配置副屏太麻烦？经常离开工位？
+- **即插即拔的快捷操作**，解放双手，一键识别并配置副屏，随心设置你喜欢的使用方式，**ReDisplay** 可以随你的设备开机启动，也可在你接入设备时自动连接。
+### 签署文件，记录笔记，或者只想写写画画？
+- **多指触摸和压感手写笔全面支持**，拿起你的笔，将设备接入电脑，即刻开始天马行空，**ReDisplay** 将你的设备化身数位屏，帮助你随时随地落地灵感，书写创意。
 
-<p align="center">
-  <img src="https://img.shields.io/badge/Platform-Windows %7C Android-blue?style=flat-square" alt="Platform" />
-  <img src="https://img.shields.io/badge/Host-C%2B%2B20%20%7C%20WGC%20%7C%20NVENC-success?style=flat-square" alt="Host" />
-  <img src="https://img.shields.io/badge/Design-Material_Design_3-blueviolet?style=flat-square" alt="MD3" />
-  <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="License" />
-</p>
+<details>
+<summary> 👓 探索 ReDisplay 的更多能力？ </summary>
 
+### 让我的 NUC/无头主机 也能大放异彩？
+- 仅需一次设置，**为你的 无头主机/NUC 搭配便携屏幕**，无需购置便携屏，将您的设备插入主机，ReDisplay 将随您的设备启动并自动连接主机。
 
-ReDisplay 是一套开源、全链路硬件加速的超低延迟有线副屏拓展系统。基于高速 USB 3.2 Type-C 线缆，将安卓设备无缝接入 Windows ，作为原生高刷新率副屏。
+</details>
+
+### 以及 ... 更流畅的副屏体验，更美观的UI界面，更低的设备占用，尽在 ReDisplay
+
+## 🚀 快速上手 ReDisplay
+
+### 1. 检查您的设备
+
+- **操作系统**：Windows 10 或 Windows 11
+- **硬件设备**：**NVIDIA 显卡** (需支持 NVENC)
+- **安卓设备**：**骁龙**处理器， Android 11或更高
+- **高速线材**：支持**数据传输**的线材 (推荐 USB 3.2 Gen 2 或更高)
+
+### 2. 快速首次连接
+- **下载并安装ReDisplay**：点击上方「下载安装包」，完成安装。
+- **完成 ADB 下载**：在 ReDisplay 的「连接」页选择「设置 ADB」→「同意并下载」。
+- **开启安卓调试**：安卓端「设置」→「开发者选项」→ 开启「USB 调试」。
+- **插入线材，即刻畅联**：插入您的线材，按提示信任设备，随后一键畅联！
+
+<details>
+<summary> ⚙️ 遇到问题？ </summary>
+
+- **设备列表为空？**：确认数据线支持数据传输，解锁平板，查看是否有 USB 调试授权提示，点击「刷新」。
+
+- **分辨率异常？**：先于「连接检查」页面「适配设备」，给予管理员权限，ReDisplay 将为您的设备自动适配分辨率
+
+- **缺少运行库？**：需要 [Visual C++ x64 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)。
+
+- **缺少 ADB 或自动下载出错？**：需要 [Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools)
+
+</details>
 
 ## 🎉 版本维护 V1.3.6
 
@@ -31,6 +55,9 @@ ReDisplay 是一套开源、全链路硬件加速的超低延迟有线副屏拓�
 - **减少重复查询**：修复了重复轮询的问题，现在连接页、后台轮询与串流启动将共用正在进行的设备扫描。
 - **精确连接状态**：修复了连接状态问题
 - **优化性能诊断**：完善了逐帧追踪的日志格式。
+
+<details>
+<summary>🛠️ 查看历史更新</summary>
 
 ### 与 V1.3.4 相比
 
@@ -66,6 +93,8 @@ ReDisplay 是一套开源、全链路硬件加速的超低延迟有线副屏拓�
 - **布局更清晰**：全新的遥测页面，层次分明，层级重构。
 - **Android 界面更新**：全新的安卓端UI/UX，始终简洁易用，清爽流畅
 
+</details>
+
 ## ✨ 功能/特性
 
 - **2.8K 180+ Hz**：“拉满”帧率画质
@@ -74,7 +103,7 @@ ReDisplay 是一套开源、全链路硬件加速的超低延迟有线副屏拓�
 - **参数随心调控**：参数自主可控
 - **设备输入回传**：触控手写支持
 - **实时状态遥测**：完整性能报告
-- **智能设备握手**：自动生成驱动
+- **智能设备握手**：自动适配驱动
 - **线材实时测速**：可视链路速率
 - **软件开箱即用**：解压即可运行
 - **MD 设计风格**：界面清爽统一
@@ -83,25 +112,6 @@ ReDisplay 是一套开源、全链路硬件加速的超低延迟有线副屏拓�
 - **多设备热插拔**：插拔即连即用
 - **中英双语切换**：语言一键切换
 - **多彩配色随心**：主题自由搭配
-
-## 🚀 快速上手
-
-### 1. 准备工作
-
-- **操作系统**: Windows 10/11 + NVIDIA 显卡 (需支持 NVENC)
-- **安卓设备**: Snapdragon + Android 11+
-- **开启调试**: 安卓端【设置】→【开发者选项】中开启【USB 调试】。
-- **连接线材（建议）**: USB 3.2 Gen 2 (或更高)
-
-> 需要 [Visual C++ x64 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)。
-
->需要 [Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools)
-
-### 2. 启动服务
-- 运行 `ReDisplay-v1.3.6-Setup-Win64.exe` 安装，或解压 `ReDisplay-v1.3.6-Win64.zip` 后运行 `ReDisplay.exe`。
-- 首次运行服务可能需要提升的管理员身份以**安装或更新 Android 应用/安装虚拟屏幕驱动**
-- 首次使用可于「连接 → 设置 ADB → 同意并下载」从 Google 下载最新Android SDK Platform-Tools，也可自行配置或选择含 adb.exe 的 platform-tools 文件夹。
-
 
 ## 📊 实测数据
 
@@ -117,7 +127,7 @@ Windows 11 24H2 + Android 16 + USB 3.2 Gen2 下：
 
 ### 版本优化
 
-在引入大量新功能的前提下，V1.3.0基本保持了V1.2.1的高水准，且我们着重优化了编码P95水平
+在引入大量新功能的前提下，V1.3.X 保持了 V1.2.1 的高水准，且我们着重优化了编码P95水平
 
 | 目标 FPS | 版本 | Host 发送 FPS | Android 提交 FPS | 图层呈现 FPS | 呈现间隔 P95 | 编码 P95 |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -127,8 +137,6 @@ Windows 11 24H2 + Android 16 + USB 3.2 Gen2 下：
 |180|V1.1.0|179.8|179.6|179.38|8.33 ms|2.72 ms|
 |180|V1.2.0|179.9|179.8|**179.60**|8.33 ms|2.71 ms|
 |180|**V1.3.0**|180.1|**179.8**|179.34|8.33 ms|**2.68 ms**|
-
-> 我们建议，无需使用 V1.3.X 版本中新增的触控/手写笔支持功能的用户继续使用性能优化最佳的 V1.2.1 版本以获得最佳副屏使用体验
 
 ## 📐 低延迟架构
 
@@ -158,7 +166,7 @@ Windows 11 24H2 + Android 16 + USB 3.2 Gen2 下：
 (Stage 7) SurfaceFlinger
 ```
 
-### 🔧 多层级优化
+### 🔧 更多层级优化
 
 - **WGC 多缓冲管线 —— W.G.C 3-Buffer Drop-to-Latest Pipeline**
 - **NVENC 纹理注册缓存 —— NVENC Texture Registration Cache**
