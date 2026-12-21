@@ -29,6 +29,7 @@
 #include "transport.h"
 #include "session.h"
 #include "pointer_input.h"
+#include "display_activity.h"
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "d3d11.lib")
@@ -193,6 +194,7 @@ struct Settings {
     std::string profile = "balanced";
     bool gui = false;
     bool reconnect = true;
+    int saverSeconds = 0;
     bool disconnectVirtualDisplay = false;
     bool trace = false;
     bool input = false;
@@ -244,6 +246,7 @@ static bool LoadSettings(int argc, char* argv[], Settings& config) {
         else {
             int* field = nullptr;
             if (arg == "--display") field = &config.display;
+            else if (arg == "--saver-seconds") field = &config.saverSeconds;
             else if (arg == "--width") field = &config.width;
             else if (arg == "--height") field = &config.height;
             else if (arg == "--fps") field = &config.fps;
@@ -253,7 +256,7 @@ static bool LoadSettings(int argc, char* argv[], Settings& config) {
         }
     }
     if (config.serial == "auto") config.serial.clear();
-    return (!config.trace || config.gui) && config.display >= -1 && config.width > 0 && config.width <= 8192 &&
+    return config.saverSeconds >= 0 && config.saverSeconds <= 600 && (!config.trace || config.gui) && config.display >= -1 && config.width > 0 && config.width <= 8192 &&
            config.height > 0 && config.height <= 8192 && config.fps >= 0 && config.fps <= 240 &&
            config.bitrate > 0 && config.bitrate <= 300 && config.port >= 0 && config.port <= 65535 &&
            (config.bufferMode == "smooth" || config.bufferMode == "lowlatency") &&
@@ -669,9 +672,9 @@ static void Stream(AdbManager& adb, const AdbDevice& android, Settings& config, 
     }
     if (!g_running) return;
     ReportState(config.gui, "launching_app", "Launching ReDisplay on " + android.model);
-    const bool warmLaunch = adb.LaunchClientApp(android.serial, session.endpoint, session.BootstrapKey());
+    const bool warmLaunch = adb.LaunchClientApp(android.serial, session.endpoint, session.BootstrapKey(), config.saverSeconds);
     if (!g_running) return;
-    if (!warmLaunch && !adb.LaunchClientApp(android.serial, session.endpoint, session.BootstrapKey(), true)) {
+    if (!warmLaunch && !adb.LaunchClientApp(android.serial, session.endpoint, session.BootstrapKey(), config.saverSeconds, true)) {
         ReportState(config.gui, "error", "ReDisplay could not start on Android");
         return;
     }
@@ -694,7 +697,7 @@ static void Stream(AdbManager& adb, const AdbDevice& android, Settings& config, 
 
     StreamSocket sock{ ConnectToClient(forward.port, session, warmLaunch ? 8 : 15) };
     if (sock.value == INVALID_SOCKET && warmLaunch && g_running &&
-        adb.LaunchClientApp(android.serial, session.endpoint, session.BootstrapKey(), true)) {
+        adb.LaunchClientApp(android.serial, session.endpoint, session.BootstrapKey(), config.saverSeconds, true)) {
         sock.value = ConnectToClient(forward.port, session);
     }
     if (sock.value == INVALID_SOCKET) {
@@ -765,7 +768,8 @@ static void Stream(AdbManager& adb, const AdbDevice& android, Settings& config, 
         packet.header.payload_size = htonl(static_cast<uint32_t>(packet.payload.size()));
         needIdr = !sender.Push(std::move(packet));
     };
-    bool captureReady = capture.Initialize(device.get(), display.hMonitor, fps, encodeFrame);
+    HMONITOR capturedMonitor = display.hMonitor;
+    bool captureReady = capture.Initialize(device.get(), capturedMonitor, fps, encodeFrame);
     // The desktop path can be active before WGC can open its monitor after a topology change.
     for (int retry = 0; !captureReady && !display.managedId.empty() && g_running && retry < 4; ++retry) {
         capture.Stop();
@@ -776,7 +780,8 @@ static void Stream(AdbManager& adb, const AdbDevice& android, Settings& config, 
             return candidate.managedId == display.managedId;
         });
         if (monitor != displays.end() && monitor->hMonitor) {
-            captureReady = capture.Initialize(device.get(), monitor->hMonitor, fps, encodeFrame);
+            capturedMonitor = monitor->hMonitor;
+            captureReady = capture.Initialize(device.get(), capturedMonitor, fps, encodeFrame);
         }
     }
     if (!captureReady) {
@@ -818,12 +823,14 @@ static void Stream(AdbManager& adb, const AdbDevice& android, Settings& config, 
         std::cout << "[Streaming] " << width << 'x' << height << " @" << fps << " Hz" << std::endl;
     }
 
+    DisplayActivity activity(config.saverSeconds ? capturedMonitor : nullptr);
     NetworkStats network;
     if (config.trace) network.trace.reserve(256);
     auto lastTime = steady_clock::now();
     uint64_t lastSent = 0, lastBytes = 0, lastArrived = 0;
     uint64_t lastCpu = ProcessCpuUs();
     while (g_running && sender.alive && capture.IsHealthy() && encodeHealthy && control.Poll(sock.value)) {
+        if (activity.Poll()) sender.SignalActivity();
         if (std::exchange(control.inputModeConfirmed, false)) {
             std::cout << "{\"type\":\"input_result\",\"session\":" << sessionNumber
                       << ",\"input\":" << (config.input ? "true" : "false") << ",\"success\":true}" << std::endl;
@@ -940,7 +947,7 @@ int main(int argc, char* argv[]) {
             std::cout << (DisplayManager::IsVddDriverInstalled() ? "true" : "false") << std::endl;
             return 0;
         }
-        if (arg == "--version") { std::cout << "ReDisplay Host 1.3.6\n"; return 0; }
+        if (arg == "--version") { std::cout << "ReDisplay Host 1.3.7\n"; return 0; }
         if (arg == "--gui") config.gui = true;
     }
     if (!LoadSettings(argc, argv, config)) {

@@ -31,6 +31,7 @@ public class NetworkServer implements Runnable {
     private static final int VIDEO = 1;
     private static final int CONFIG = 2;
     private static final int PING = 3;
+    private static final int PING_DISPLAY_ACTIVITY = 1;
     private static final int PONG = 4;
     private static final int REQUEST_IDR = 5;
     private static final int READY = 6;
@@ -47,9 +48,10 @@ public class NetworkServer implements Runnable {
     private static final int INITIAL_SLOT_BYTES = 256 * 1024;
 
     public interface StatusListener {
-        void onConnected(boolean inputEnabled);
+        void onConnected(NetworkServer source, boolean inputEnabled);
         void onInputModeChanged(boolean enabled);
-        void onDisconnected();
+        void onDisplayActivity(NetworkServer source);
+        void onDisconnected(NetworkServer source, boolean wasConnected);
         void onResolutionChanged(int width, int height, int fps);
         void onStatsUpdate(float fps, int bitrateKbps);
         boolean isDeviceLockedCached();
@@ -59,6 +61,10 @@ public class NetworkServer implements Runnable {
     private final StatusListener listener;
     private final DisplayManager displays;
     private volatile boolean running;
+    private boolean connected; // Only read and written by the network thread.
+    private final VideoActivity videoActivity;
+
+    long lastMotionMs() { return videoActivity == null ? 0 : videoActivity.lastMotionMs(); }
     private LocalServerSocket serverSocket;
     private final String endpoint, bootstrap;
     private volatile PointerSender pointers;
@@ -68,7 +74,8 @@ public class NetworkServer implements Runnable {
     private Thread serverThread;
 
     public NetworkServer(VideoDecoder decoder, StatusListener listener, DisplayManager displays,
-                         String endpoint, String bootstrap) {
+                         String endpoint, String bootstrap, boolean saverEnabled) {
+        videoActivity = saverEnabled ? new VideoActivity() : null;
         this.decoder = decoder;
         this.listener = listener;
         this.displays = displays;
@@ -285,8 +292,12 @@ public class NetworkServer implements Runnable {
                             } catch (InterruptedException ignored) {}
                         }, "ReDisplay-Keepalive");
                         watchdog.start();
+                        connected = false;
                         try { handleClient(socket); }
-                        finally { watchdog.interrupt(); }
+                        finally {
+                            watchdog.interrupt();
+                            if (running) listener.onDisconnected(this, connected);
+                        }
                     } catch (IOException e) {
                         if (running) Log.i(TAG, "Connection ended: " + e.getMessage());
                     } finally {
@@ -296,7 +307,10 @@ public class NetworkServer implements Runnable {
                 }
             } finally { listenerSocket.close(); }
         } catch (IOException e) {
-            if (running) Log.w(TAG, "Listener failed", e);
+            if (running) {
+                Log.w(TAG, "Listener failed", e);
+                listener.onDisconnected(this, false);
+            }
         } finally {
             synchronized (this) { serverSocket = null; }
         }
@@ -396,7 +410,8 @@ public class NetworkServer implements Runnable {
                     pointers = new PointerSender(uplink, inputEnabled);
                     inputWriter = new Thread(pointers, "ReDisplay-Pointer");
                     inputWriter.start();
-                    listener.onConnected(inputEnabled);
+                    connected = true;
+                    listener.onConnected(this, inputEnabled);
                     trace = reserved == TRACE_V1;
                     final int telemetry = reserved;
                     reporter = new Thread(() -> report(uplink, received, decodeRing, telemetry), "ReDisplay-Telemetry");
@@ -407,6 +422,7 @@ public class NetworkServer implements Runnable {
                     slot.ensureCapacity(size);
                     in.readFully(slot.data, 0, size);
                     received.add(size);
+                    if (videoActivity != null) videoActivity.frame(SystemClock.elapsedRealtime());
                     long presentationUs = Math.max(lastPresentationUs + 1, System.nanoTime() / 1000);
                     lastPresentationUs = presentationUs;
                     slot.length = size;
@@ -420,6 +436,9 @@ public class NetworkServer implements Runnable {
                     uplink.sendPacket(INPUT_MODE, flags, timestampUs, null, 0);
                     listener.onInputModeChanged(flags == 1);
                 } else if (configured && type == PING && size == 0) {
+                    if (videoActivity != null && (flags & PING_DISPLAY_ACTIVITY) != 0) {
+                        listener.onDisplayActivity(this);
+                    }
                     if (trace) {
                         long receiveUs = System.nanoTime() / 1000;
                         byte[] times = ByteBuffer.allocate(16).putLong(receiveUs)
@@ -454,7 +473,6 @@ public class NetworkServer implements Runnable {
             }
             if (configured) {
                 decoder.endStream();
-                if (running) listener.onDisconnected();
             }
             if (reporter != null) {
                 reporter.interrupt();

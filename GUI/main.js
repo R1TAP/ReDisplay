@@ -1,12 +1,12 @@
 const { app, BrowserWindow, ipcMain, Tray, Menu, dialog, powerMonitor, shell } = require('electron');
 const path = require('path');
 const os = require('os');
-const { findAdb, resolveAdbFolder, validateAdb, installPlatformTools, platformToolsPage } = require('./adb-tools');
+const { installApk, sleepIfStreaming, findAdb, resolveAdbFolder, validateAdb, installPlatformTools, platformToolsPage } = require('./adb-tools');
 const { createDiscovery, usbCandidates } = require('./discovery');
 const discover = createDiscovery();
 const profiles = require('./profiles');
 const { summarizeTrace, parseLayerLatency, summarizePresentation } = require('./telemetry');
-const { version, clientVersion = version } = require('./package.json');
+const { version, clientVersion = version, clientVersionCode } = require('./package.json');
 const { translate } = require('./i18n');
 let language = 'zh-CN';
 const t = (key, values) => translate(language, key, values);
@@ -533,8 +533,10 @@ async function checkClientInstalled(serial) {
     try {
         const { stdout } = await runAdb(serial, ['shell', 'dumpsys', 'package', CLIENT_PACKAGE]);
         const installedVersion = stdout.match(/^\s*versionName=(\S+)/m)?.[1];
+        const installedCode = stdout.match(/^\s*versionCode=(\d+)/m)?.[1];
+        const previousBuild = installedCode && Number(installedCode) < clientVersionCode;
         return { installed: Boolean(installedVersion), version: installedVersion,
-            update: Boolean(installedVersion && installedVersion !== clientVersion) };
+            update: Boolean(installedVersion && (installedVersion !== clientVersion || previousBuild)) };
     } catch (e) {
         return { installed: false, error: e.stderr?.trim() || e.message };
     }
@@ -544,7 +546,7 @@ async function installClientApk(serial) {
     const apk = getApkPath();
     if (!apk) return { success: false, error: t('未找到 Android APK。') };
     try {
-        await runAdb(serial, ['install', '--no-incremental', '-r', apk], 90000);
+        await installApk(runAdb, serial, apk);
         return { success: true, message: t('Android 应用安装成功') };
     } catch (e) {
         const detail = e.stderr?.trim() || e.stdout?.trim() || e.message;
@@ -854,7 +856,16 @@ async function startHostProcess(config, resume = false, automaticDevice) {
     if (!getAdbPath()) return failed(t('未找到 ADB，请在连接页设置。'));
 
     // Explicit selection and resume must also join any pending daemon startup.
-    const detected = await getDeviceSnapshot();
+    let detected = await getDeviceSnapshot();
+    // USB enumeration can lag behind the Windows resume notification.
+    const resumeDeadline = Date.now() + 8000;
+    for (let attempt = 0; resume && attempt < 10 && Date.now() < resumeDeadline && config.serial &&
+            !detected.devices.some(device => device.serial === config.serial); attempt++) {
+        if (id !== requestId || quitRequested) return { success: false, cancelled: true };
+        await new Promise(resolve => setTimeout(resolve, 750));
+        if (id !== requestId || quitRequested) return { success: false, cancelled: true };
+        detected = await getDeviceSnapshot();
+    }
     const { devices } = detected;
     if (id !== requestId || quitRequested) return { success: false, cancelled: true };
     if (detected.error) return failed(t('ADB 检查失败 · {error}', { error: detected.error }));
@@ -916,6 +927,9 @@ async function startHostProcess(config, resume = false, automaticDevice) {
     const attached = usbDevices.get(serial);
     const managedReconnect = autoConnectEnabled && autoConnectSerial === serial ? attached : undefined;
     const hostReconnect = !managedReconnect && config.autoReconnect !== false;
+    if ([15, 30, 60, 180, 300, 600].includes(config.saverSeconds)) {
+        args.push('--saver-seconds', String(config.saverSeconds));
+    }
     if (!hostReconnect) args.push('--no-reconnect');
     if (automaticDevice) args.push('--match-virtual-mode');
     if (config.trace === true) args.push('--trace');
@@ -1097,6 +1111,7 @@ if (!gotTheLock) {
         createTray();
 
         powerMonitor.on('suspend', () => {
+            if (hostProcess) sleepIfStreaming(runAdb, activeHostConfig, streamStatus).catch(() => {});
             suspendedStream = hostProcess && activeHostConfig?.autoReconnect !== false
                 ? { requestId, config: activeHostConfig } : null;
         });

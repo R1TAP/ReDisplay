@@ -2,6 +2,15 @@
     'use strict';
 
     const en = {
+        "OLED屏幕保护": "OLED screen saver",
+        "OLED屏幕保护等待时间": "OLED screen saver delay",
+        "休眠时熄屏设备": "Turn off device screen on sleep",
+        "15 秒": "15 seconds",
+        "30 秒": "30 seconds",
+        "1 分钟": "1 minute",
+        "3 分钟": "3 minutes",
+        "5 分钟": "5 minutes",
+        "10 分钟": "10 minutes",
         "自动 · 跟随设备方向": "Auto · follow device orientation",
         "虚拟显示器已断开，启动串流时连接。": "Virtual display disconnected. It connects when streaming starts.",
         "已断开": "Disconnected",

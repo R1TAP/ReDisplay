@@ -10,11 +10,11 @@ import android.content.IntentFilter;
 import android.content.ServiceConnection;
 import android.content.res.Configuration;
 import android.graphics.Color;
-import android.graphics.Typeface;
 import android.view.Gravity;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.SystemClock;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
@@ -32,8 +32,6 @@ import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.TextView;
-import android.widget.ImageView;
-import android.widget.LinearLayout;
 import android.graphics.drawable.GradientDrawable;
 import android.hardware.display.DisplayManager;
 
@@ -42,8 +40,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
 
     private DisplaySurfaceView surfaceView;
     private FrameLayout rootLayout;
-    private View waitingPanel;
-    private TextView waitingTitle;
+    private WaitingView waitingPanel;
     private TextView statsOverlay;
     private KeyguardManager keyguard;
     private volatile boolean cachedDeviceLocked;
@@ -115,50 +112,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
         return text;
     }
 
-    // UI intentionally kept 100% identical to V1.3.3 baseline for controlled-variable performance evaluation.
     private void createStatusViews() {
-        FrameLayout backdrop = new FrameLayout(this);
-        backdrop.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                new int[]{0xff111827, 0xff1d2535, 0xff11141e}));
-        rootLayout.addView(backdrop, new FrameLayout.LayoutParams(-1, -1));
-        waitingPanel = backdrop;
-
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setGravity(Gravity.CENTER_HORIZONTAL);
-        card.setPadding(dp(24), dp(26), dp(24), dp(27));
-        GradientDrawable cardBackground = panelBackground(0xff232c3d, 24);
-        cardBackground.setStroke(dp(1), 0xff39465b);
-        card.setBackground(cardBackground);
-        FrameLayout.LayoutParams cardParams = new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER);
-        cardParams.setMargins(dp(24), dp(24), dp(24), dp(24));
-        backdrop.addView(card, cardParams);
-
-        ImageView icon = new ImageView(this);
-        icon.setImageResource(R.drawable.redisplay);
-        card.addView(icon, new LinearLayout.LayoutParams(dp(54), dp(54)));
-        TextView brand = statusText(14, 0xffa7c8fa);
-        brand.setText(R.string.app_name);
-        brand.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        LinearLayout.LayoutParams brandParams = new LinearLayout.LayoutParams(-2, -2);
-        brandParams.topMargin = dp(12);
-        card.addView(brand, brandParams);
-
-        waitingTitle = statusText(24, 0xfff2f5fb);
-        waitingTitle.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        waitingTitle.setGravity(Gravity.CENTER);
-        waitingTitle.setText(R.string.waiting);
-        LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(-2, -2);
-        titleParams.topMargin = dp(10);
-        card.addView(waitingTitle, titleParams);
-
-        TextView detail = statusText(14, 0xffbcc8db);
-        detail.setText(R.string.waiting_detail);
-        detail.setGravity(Gravity.CENTER);
-        detail.setMaxWidth(dp(300));
-        LinearLayout.LayoutParams detailParams = new LinearLayout.LayoutParams(-2, -2);
-        detailParams.topMargin = dp(8);
-        card.addView(detail, detailParams);
+        waitingPanel = new WaitingView(this);
+        rootLayout.addView(waitingPanel, new FrameLayout.LayoutParams(-1, -1));
 
         statsOverlay = statusText(13, 0xfff1f5ff);
         statsOverlay.setGravity(Gravity.CENTER);
@@ -226,6 +182,89 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
         }
     };
 
+    private View blackCover;
+    private long saverDelayMs, idleSinceMs;
+    private boolean consumeWakeGesture, touching;
+    private float previousBrightness;
+    private boolean coverRequested;
+
+    private void showCover(boolean show) {
+        if (blackCover == null) return;
+        boolean visible = blackCover.getVisibility() == View.VISIBLE;
+        if (show == coverRequested && (resumed || !visible)) return;
+        coverRequested = show;
+        blackCover.animate().cancel();
+        if (show) {
+            cancelInput();
+            if (!visible) previousBrightness = getWindow().getAttributes().screenBrightness;
+            blackCover.setVisibility(View.VISIBLE);
+        } else {
+            setWindowBrightness(previousBrightness);
+            if (!resumed || destroyed) {
+                blackCover.setAlpha(0f);
+                blackCover.setVisibility(View.GONE);
+                return;
+            }
+        }
+        // Delay panel dimming until opaque. A wake mid-fade reverses from the current alpha.
+        float target = show ? 1f : 0f;
+        long duration = Math.round(400 * Math.abs(target - blackCover.getAlpha()));
+        blackCover.animate().alpha(target).setDuration(duration)
+                .setInterpolator(new android.view.animation.AccelerateDecelerateInterpolator())
+                .withEndAction(() -> {
+                    if (destroyed || coverRequested != show) return;
+                    if (show) setWindowBrightness(0.01f);
+                    else blackCover.setVisibility(View.GONE);
+                }).start();
+        Log.i(TAG, show ? "Screen saver entered" : "Screen saver exited");
+    }
+
+    private void setWindowBrightness(float value) {
+        WindowManager.LayoutParams lp = getWindow().getAttributes();
+        if (lp.screenBrightness == value) return;
+        lp.screenBrightness = value;
+        getWindow().setAttributes(lp);
+    }
+
+    private final Runnable checkSaver = new Runnable() {
+        @Override public void run() {
+            if (!resumed || destroyed || saverDelayMs == 0 || server == null) return;
+            if (touching) return; // ACTION_UP or CANCEL starts a fresh idle interval.
+            long last = Math.max(idleSinceMs, server.lastMotionMs());
+            long remaining = saverDelayMs - (SystemClock.elapsedRealtime() - last);
+            if (remaining > 0) handler.postDelayed(this, remaining);
+            else showCover(true); // Once covered, only explicit interaction can wake us.
+        }
+    };
+
+    private void resetSaver() {
+        handler.removeCallbacks(checkSaver);
+        showCover(false);
+        idleSinceMs = SystemClock.elapsedRealtime();
+        if (resumed && saverDelayMs > 0) handler.postDelayed(checkSaver, saverDelayMs);
+    }
+
+    @Override public void onDisplayActivity(NetworkServer source) {
+        handler.post(() -> {
+            if (source == server && resumed && !destroyed && saverDelayMs > 0) resetSaver();
+        });
+    }
+
+    @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            consumeWakeGesture = blackCover != null && blackCover.getVisibility() == View.VISIBLE;
+            touching = true;
+            if (saverDelayMs > 0) resetSaver();
+        } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            touching = false;
+            if (saverDelayMs > 0) resetSaver();
+        }
+        if (!consumeWakeGesture) return super.dispatchTouchEvent(event);
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) consumeWakeGesture = false;
+        return true;
+    }
+
     private void startSessionFromIntent(Intent intent) {
         if (intent == null) return;
         String endpoint = intent.getStringExtra("endpoint");
@@ -236,8 +275,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
             server.stop();
             server = null;
         }
+        saverDelayMs = Math.max(0, Math.min(600, intent.getIntExtra("saverSeconds", 0))) * 1000L;
         server = new NetworkServer(decoder, this, (DisplayManager) getSystemService(DISPLAY_SERVICE),
-                endpoint, bootstrap);
+                endpoint, bootstrap, saverDelayMs > 0);
+        resetSaver();
+        waitingPanel.setStatus(R.string.waiting);
+        waitingPanel.setVisibility(View.VISIBLE);
         server.start();
     }
 
@@ -289,6 +332,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
         rootLayout.addView(surfaceView, svParams);
 
         createStatusViews();
+        blackCover = new View(this);
+        blackCover.setBackgroundColor(Color.BLACK);
+        blackCover.setAlpha(0f);
+        blackCover.setVisibility(View.GONE);
+        rootLayout.addView(blackCover, new FrameLayout.LayoutParams(-1, -1));
         setContentView(rootLayout);
         keyguard = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
         refreshDeviceLockedCache();
@@ -437,6 +485,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
     protected void onResume() {
         super.onResume();
         resumed = true;
+        resetSaver();
         refreshDeviceLockedCache();
         applyFullscreenImmersive();
         applyStreamRefreshRate();
@@ -446,6 +495,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
     @Override
     protected void onPause() {
         resumed = false;
+        touching = consumeWakeGesture = false;
+        resetSaver();
         cancelInput();
         if (displayTiming != null) displayTiming.setEnabled(false);
         super.onPause();
@@ -509,9 +560,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
     }
 
     @Override
-    public void onConnected(boolean inputEnabled) {
+    public void onConnected(NetworkServer source, boolean inputEnabled) {
         handler.post(() -> {
-            if (destroyed) return;
+            if (destroyed || source != server) return;
             waitingPanel.setVisibility(View.GONE);
             if (!inputEnabled) showTemporaryMessage(getString(R.string.connected, streamFps), 1800);
             if (displayService != null) {
@@ -530,9 +581,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
     }
 
     @Override
-    public void onDisconnected() {
+    public void onDisconnected(NetworkServer source, boolean wasConnected) {
         handler.post(() -> {
-            if (destroyed) return;
+            if (destroyed || source != server) return;
             handler.removeCallbacks(hideOverlayRunnable);
             streamFps = 0;
             cancelInput();
@@ -551,7 +602,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
                 }
             }
             hideOverlayRunnable.run();
-            waitingTitle.setText(R.string.disconnected);
+            waitingPanel.setStatus(wasConnected ? R.string.disconnected : R.string.connection_failed);
             waitingPanel.setVisibility(View.VISIBLE);
             if (displayService != null) {
                 displayService.updateNotificationText(getString(R.string.waiting_notification));
@@ -588,6 +639,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
     @Override
     protected void onDestroy() {
         destroyed = true;
+        if (blackCover != null) blackCover.animate().cancel();
         try { unregisterReceiver(lockReceiver); } catch (IllegalArgumentException ignored) {}
         ((DisplayManager) getSystemService(DISPLAY_SERVICE)).unregisterDisplayListener(displayListener);
         if (displayTiming != null) displayTiming.setEnabled(false);

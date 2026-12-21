@@ -1,5 +1,7 @@
 # Third-Party Notices & Licenses
 
+The Android waiting screen uses static vector artwork based on Archivo (Omnibus-Type) and MiSans (Xiaomi). The APK does not include their font files.
+
 ReDisplay incorporates or interfaces with the following third-party components:
 
 ---

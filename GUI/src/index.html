@@ -373,6 +373,23 @@
                             <input id="switch-auto-connect" type="checkbox" role="switch" disabled>
                             <p id="auto-connect-device" class="field-hint" hidden></p>
                         </div>
+                        <div class="switch-row auto-connect-row">
+                            <label for="switch-saver"><span data-t="OLED屏幕保护">OLED屏幕保护</span></label>
+                            <select data-stream-setting id="select-saver" data-label="OLED屏幕保护等待时间">
+                                <button type="button"><selectedcontent></selectedcontent></button>
+                                <option value="15" data-t="15 秒">15 秒</option>
+                                <option value="30" data-t="30 秒">30 秒</option>
+                                <option value="60" data-t="1 分钟">1 分钟</option>
+                                <option value="180" data-t="3 分钟">3 分钟</option>
+                                <option value="300" data-t="5 分钟">5 分钟</option>
+                                <option value="600" data-t="10 分钟">10 分钟</option>
+                            </select>
+                            <input data-stream-setting id="switch-saver" type="checkbox" role="switch">
+                        </div>
+                        <label class="switch-row" for="switch-sleep">
+                            <span><span data-t="休眠时熄屏设备">休眠时熄屏设备</span></span>
+                            <input data-stream-setting id="switch-sleep" type="checkbox" role="switch">
+                        </label>
                         <label class="switch-row" for="switch-autoreconnect">
                             <span><span data-t="断线自动重连">断线自动重连</span></span>
                             <input data-stream-setting id="switch-autoreconnect" type="checkbox" role="switch" checked>

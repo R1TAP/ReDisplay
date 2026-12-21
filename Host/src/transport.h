@@ -102,6 +102,12 @@ public:
         return true;
     }
 
+    void SignalActivity() {
+        std::lock_guard lock(m_mutex);
+        m_activity = true;
+        m_ready.notify_one();
+    }
+
     void SetInputMode(bool enabled, uint64_t generation) {
         std::lock_guard lock(m_mutex);
         m_inputMode = PacketHeader{htonl(REDISPLAY_MAGIC), PACKET_TYPE_INPUT_MODE, static_cast<uint8_t>(enabled),
@@ -154,14 +160,15 @@ private:
             std::optional<PacketHeader> control;
             {
                 std::unique_lock lock(m_mutex);
-                auto ready = [this] { return m_stopping || m_inputMode || !m_queue.empty(); };
+                auto ready = [this] { return m_stopping || m_inputMode || m_activity || !m_queue.empty(); };
                 m_ready.wait_until(lock, nextPing, ready);
                 if (m_stopping) break;
                 if (m_inputMode) {
                     control = std::exchange(m_inputMode, std::nullopt);
-                } else if (const auto now = steady_clock::now(); now >= nextPing) {
+                } else if (const auto now = steady_clock::now(); m_activity || now >= nextPing) {
                     nextPing = now + seconds(1);
-                    control = PacketHeader{htonl(REDISPLAY_MAGIC), PACKET_TYPE_PING, 0, 0, Network64(ClockUs(now)), 0};
+                    const uint8_t flags = std::exchange(m_activity, false) ? PING_DISPLAY_ACTIVITY : 0;
+                    control = PacketHeader{htonl(REDISPLAY_MAGIC), PACKET_TYPE_PING, flags, 0, Network64(ClockUs(now)), 0};
                 } else {
                     packet = std::move(m_queue.front());
                     m_queue.pop_front();
@@ -200,6 +207,7 @@ private:
     std::mutex m_mutex;
     std::condition_variable m_ready;
     std::deque<EncodedPacket> m_queue;
+    bool m_activity = false;
     std::optional<PacketHeader> m_inputMode;
     std::vector<std::vector<uint8_t>> m_payloadPool;
     NetworkStats m_stats;

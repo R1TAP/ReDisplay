@@ -108,4 +108,37 @@ async function installPlatformTools(target) {
     }
 }
 
-module.exports = { findAdb, resolveAdbFolder, validateAdb, installPlatformTools, platformToolsPage };
+// Legacy adb may exit with code 0 even if Package Manager printed Failure.
+async function installApk(runAdb, serial, apk) {
+    async function install(args) {
+        const result = await runAdb(serial, args, 90000);
+        const output = [result.stdout, result.stderr].join('\n').trim();
+        if (!/^Success\s*$/im.test(output) || /Failure\s*\[/i.test(output)) {
+            throw new Error(output || 'ADB install returned no confirmation');
+        }
+    }
+    for (const options of [['--no-incremental', '-r'], ['-r']]) {
+        try {
+            return await install(['install', ...options, apk]);
+        } catch (error) {
+            const detail = [error.stderr, error.stdout, error.message].join('\n');
+            if (error.killed || /INSTALL_(?:FAILED|PARSE_FAILED)|Failure\s*\[|unauthorized|device offline|no devices|not found.*device|permission denied|ENOENT/i.test(detail)) throw error;
+        }
+    }
+    const remote = '/data/local/tmp/redisplay-' + require('node:crypto').randomUUID() + '.apk';
+    try {
+        await runAdb(serial, ['push', apk, remote], 90000);
+        await install(['shell', 'pm', 'install', '-r', remote]);
+    } finally {
+        await runAdb(serial, ['shell', 'rm', '-f', remote], 5000).catch(() => {});
+    }
+}
+
+async function sleepIfStreaming(runAdb, config, status) {
+    if (status !== 'streaming' || config?.sleepTablet !== true || !config.serial) return;
+    // Check focus and sleep in a single device shell during the short suspend window.
+    const command = "dumpsys window | grep -F 'mCurrentFocus=' | grep -Fq ' com.redisplay.client.v120demo/com.redisplay.client.MainActivity}' && input keyevent KEYCODE_SLEEP";
+    await runAdb(config.serial, ['shell', command], 1500);
+}
+
+module.exports = { installApk, sleepIfStreaming, findAdb, resolveAdbFolder, validateAdb, installPlatformTools, platformToolsPage };

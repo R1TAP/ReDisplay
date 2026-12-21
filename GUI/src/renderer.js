@@ -6,12 +6,16 @@
     const swatches = [...document.querySelectorAll('[data-palette]')];
     const labels = new Map();
     const optionLabels = new WeakMap();
-    const preferences = { language: 'zh-CN', theme: 'system', palette: 'lavender', disconnectVirtualDisplay: false };
+    const preferences = { language: 'zh-CN', theme: 'system', palette: 'lavender', disconnectVirtualDisplay: false,
+        saver: false, saverDelay: 60, sleepTablet: false };
     try {
         const saved = JSON.parse(localStorage.getItem('preferences') || '{}');
         if (['zh-CN', 'en'].includes(saved?.language)) preferences.language = saved.language;
         if (['system', 'light', 'dark'].includes(saved?.theme)) preferences.theme = saved.theme;
         if (swatches.some(button => button.dataset.palette === saved?.palette)) preferences.palette = saved.palette;
+        preferences.saver = saved?.saver === true;
+        preferences.sleepTablet = saved?.sleepTablet === true;
+        if ([15, 30, 60, 180, 300, 600].includes(saved?.saverDelay)) preferences.saverDelay = saved.saverDelay;
         preferences.disconnectVirtualDisplay = saved?.disconnectVirtualDisplay === true;
     } catch {
         // Use defaults if saved preferences cannot be read.
@@ -77,6 +81,9 @@
         resolution: $('select-resolution'),
         fps: $('slider-fps'),
         bitrate: $('slider-bitrate'),
+        saver: $('switch-saver'),
+        saverDelay: $('select-saver'),
+        sleepTablet: $('switch-sleep'),
         reconnect: $('switch-autoreconnect'),
         trace: $('switch-trace'),
         input: $('switch-input')
@@ -779,6 +786,12 @@
     function applySettings(config) {
         if (config.serial !== undefined) controls.device.value = config.serial;
         if (config.displayName !== undefined) controls.display.value = config.displayName || '';
+        if (config.saverSeconds !== undefined) {
+            controls.saver.checked = config.saverSeconds > 0;
+            if (config.saverSeconds) controls.saverDelay.value = config.saverSeconds;
+        }
+        if (config.sleepTablet !== undefined) controls.sleepTablet.checked = config.sleepTablet;
+        if (config.saverSeconds !== undefined || config.sleepTablet !== undefined) saveProtection();
         if (config.autoReconnect !== undefined) controls.reconnect.checked = config.autoReconnect;
         if (config.input !== undefined) controls.input.checked = config.input;
         if (config.trace !== undefined) controls.trace.checked = config.trace;
@@ -808,6 +821,21 @@
     controls.bitrate.addEventListener('input', () => setBitrate(Number(controls.bitrate.value)));
     controls.bitrate.addEventListener('change', () => changeBitrate(Number(controls.bitrate.value)));
     renderRangeTicks('bitrate-ticks', bitrateSteps, changeBitrate);
+    function saveProtection() {
+        preferences.saver = controls.saver.checked;
+        preferences.saverDelay = Number(controls.saverDelay.value);
+        preferences.sleepTablet = controls.sleepTablet.checked;
+        savePreferences();
+    }
+    controls.saver.checked = preferences.saver;
+    controls.saverDelay.value = preferences.saverDelay;
+    controls.sleepTablet.checked = preferences.sleepTablet;
+    for (const control of [controls.saver, controls.saverDelay, controls.sleepTablet]) {
+        control.addEventListener('change', () => {
+            saveProtection();
+            settingsChanged();
+        });
+    }
     controls.reconnect.addEventListener('change', settingsChanged);
     controls.trace.addEventListener('change', settingsChanged);
     controls.input.addEventListener('change', async () => {
@@ -838,6 +866,8 @@
             displayName: controls.display.value,
             autoResolution: !resolutionChosen,
             orientation: settings.height > settings.width ? 'portrait' : 'landscape',
+            saverSeconds: controls.saver.checked ? Number(controls.saverDelay.value) : 0,
+            sleepTablet: controls.sleepTablet.checked,
             autoReconnect: controls.reconnect.checked,
             disconnectVirtualDisplay: preferences.disconnectVirtualDisplay,
             input: controls.input.checked,

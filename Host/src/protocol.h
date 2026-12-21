@@ -3,6 +3,7 @@
 
 #pragma pack(push, 1)
 
+constexpr uint8_t PING_DISPLAY_ACTIVITY = 1;
 constexpr uint16_t CLIENT_TELEMETRY_V1 = 0x1301;
 constexpr uint16_t CLIENT_TRACE_V1 = 0x1302;
 constexpr uint32_t MAX_CONTROL_BYTES = 4096;

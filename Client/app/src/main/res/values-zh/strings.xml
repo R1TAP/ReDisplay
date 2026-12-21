@@ -16,5 +16,5 @@
     <string name="notification_description">显示有线副屏的连接状态</string>
     <string name="notification_title">ReDisplay 有线副屏</string>
     <string name="unlock">请解锁设备以使用触控。</string>
-    <string name="waiting_detail">连接 USB 后，在电脑端 ReDisplay 启动串流。</string>
+    <string name="connection_failed">连接失败</string>
 </resources>
