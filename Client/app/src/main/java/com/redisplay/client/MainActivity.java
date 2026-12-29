@@ -241,7 +241,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
         handler.removeCallbacks(checkSaver);
         showCover(false);
         idleSinceMs = SystemClock.elapsedRealtime();
-        if (resumed && saverDelayMs > 0) handler.postDelayed(checkSaver, saverDelayMs);
+        if (resumed && !waitingForHost && saverDelayMs > 0) handler.postDelayed(checkSaver, saverDelayMs);
     }
 
     @Override public void onDisplayActivity(NetworkServer source) {
@@ -265,6 +265,40 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
         return true;
     }
 
+    private String activeEndpoint;
+    private int problem;
+    private boolean waitingForHost = true;
+    private final Runnable releaseScreen = () -> {
+        if (waitingForHost && !destroyed) {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            Log.i(TAG, "Waiting timeout: released keep-screen-on");
+        }
+    };
+
+    private void watchConnection() {
+        waitingForHost = true;
+        handler.removeCallbacks(checkSaver);
+        showCover(false);
+        handler.removeCallbacks(releaseScreen);
+        handler.postDelayed(releaseScreen, 600_000L);
+    }
+
+    // Only shell/system broadcasts for this attempt can change the waiting text.
+    private final BroadcastReceiver failureReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            if (destroyed || activeEndpoint == null || !activeEndpoint.equals(intent.getStringExtra("endpoint"))) return;
+            String code = intent.getStringExtra("code");
+            if (code == null || !code.matches("[A-Z_]{1,28}")) return;
+            int hint = R.string.host_problem;
+            if (code.equals("ENC_VERSION")) hint = R.string.host_driver;
+            else if (code.equals("GPU") || code.startsWith("ENC_")) hint = R.string.host_encoder;
+            else if (code.startsWith("DISPLAY") || code.startsWith("CAPTURE")) hint = R.string.host_display;
+            else if (code.equals("DECODER")) hint = R.string.host_decoder;
+            problem = hint;
+            if (waitingForHost) waitingPanel.setProblem(problem);
+        }
+    };
+
     private void startSessionFromIntent(Intent intent) {
         if (intent == null) return;
         String endpoint = intent.getStringExtra("endpoint");
@@ -275,6 +309,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
             server.stop();
             server = null;
         }
+        activeEndpoint = endpoint;
+        problem = 0;
+        watchConnection();
         saverDelayMs = Math.max(0, Math.min(600, intent.getIntExtra("saverSeconds", 0))) * 1000L;
         server = new NetworkServer(decoder, this, (DisplayManager) getSystemService(DISPLAY_SERVICE),
                 endpoint, bootstrap, saverDelayMs > 0);
@@ -350,6 +387,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
             registerReceiver(lockReceiver, lockFilter);
         }
 
+        IntentFilter failures = new IntentFilter("com.redisplay.client.FAILURE");
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(failureReceiver, failures, "android.permission.DUMP", null, Context.RECEIVER_EXPORTED);
+        } else {
+            registerReceiver(failureReceiver, failures, "android.permission.DUMP", null);
+        }
+        watchConnection();
         hideOverlayRunnable = () -> {
             statsOverlay.setVisibility(View.GONE);
             showingStats = false;
@@ -563,6 +607,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
     public void onConnected(NetworkServer source, boolean inputEnabled) {
         handler.post(() -> {
             if (destroyed || source != server) return;
+            waitingForHost = false;
+            handler.removeCallbacks(releaseScreen);
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            resetSaver();
             waitingPanel.setVisibility(View.GONE);
             if (!inputEnabled) showTemporaryMessage(getString(R.string.connected, streamFps), 1800);
             if (displayService != null) {
@@ -602,7 +650,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
                 }
             }
             hideOverlayRunnable.run();
+            watchConnection();
             waitingPanel.setStatus(wasConnected ? R.string.disconnected : R.string.connection_failed);
+            if (problem != 0) waitingPanel.setProblem(problem);
             waitingPanel.setVisibility(View.VISIBLE);
             if (displayService != null) {
                 displayService.updateNotificationText(getString(R.string.waiting_notification));
@@ -640,6 +690,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ne
     protected void onDestroy() {
         destroyed = true;
         if (blackCover != null) blackCover.animate().cancel();
+        try { unregisterReceiver(failureReceiver); } catch (IllegalArgumentException ignored) {}
         try { unregisterReceiver(lockReceiver); } catch (IllegalArgumentException ignored) {}
         ((DisplayManager) getSystemService(DISPLAY_SERVICE)).unregisterDisplayListener(displayListener);
         if (displayTiming != null) displayTiming.setEnabled(false);

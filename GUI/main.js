@@ -84,7 +84,48 @@ function setLiveSetting(name, value) {
 function finishPendingSettings() {
     for (const request of pendingSettings.values()) request.finish(false);
 }
-let suspendedStream;
+let suspendedStream, sleeping = false, resumeBlocked = '';
+const issues = require('./src/issues');
+const diagnostic = require('./diagnostics');
+const details = [];
+const knownSerials = new Set();
+let lastStage = '', lastForward, lastAttempt;
+function record(stage, raw = '') {
+    const message = diagnostic.clean(raw, knownSerials);
+    const line = new Date().toISOString() + '  ' + stage + '  ' + message;
+    details.push(line);
+    if (details.length > 300) details.shift();
+    sendToWindow('stream-event', { type: 'detail', line });
+}
+function failure(raw, fallback) {
+    const issue = issues.match(raw, fallback);
+    record(issue, raw);
+    return { success: false, issue, error: issues.explain(issue, language).message };
+}
+async function exportDiagnostics(mode, selected, log) {
+    if (!['copy','file'].includes(mode) || !Array.isArray(log)) throw new Error('Invalid diagnostic request');
+    const serial = activeStreamSerial || selected || lastAttempt?.serial || currentConfig.serial;
+    if (serial) knownSerials.add(serial);
+    let filePath;
+    if (mode === 'file') {
+        const choice = await dialog.showSaveDialog(mainWindow, {
+            defaultPath: 'ReDisplay-' + version + '-diagnostics-' + Date.now() + '.json',
+            filters: [{ name: 'JSON', extensions: ['json'] }]
+        });
+        if (choice.canceled) return { canceled: true };
+        filePath = choice.filePath;
+    }
+    const text = await diagnostic.collect({ serial, adb: getAdbPath(), host: getHostExePath(),
+        app: { version, clientVersion, clientVersionCode, electron: process.versions.electron },
+        selected: selectedAdb, managed: managedAdbDirectory, config: hostProcess ? activeHostConfig : lastAttempt || currentConfig,
+        specs: detectDeviceSpecs, check: checkClientInstalled, runAdb, stage: lastStage,
+        session: hostProcess && !performanceReport?.endedAt ? performanceReport?.stream : null,
+        client: hostProcess && !performanceReport?.endedAt ? performanceReport?.android : null,
+        usb: usbMeasurements.get(serial), detail: details, log, serials: knownSerials });
+    if (mode === 'copy') require('electron').clipboard.writeText(text);
+    else await fs.promises.writeFile(filePath, text + '\n', 'utf8');
+    return { success: true };
+}
 
 // Dynamic Path Resolution
 function getHostExePath() {
@@ -133,10 +174,13 @@ async function changeAdb(useDownload) {
         const staged = adbSelectionFile + '.tmp';
         await fs.promises.writeFile(staged, JSON.stringify({ path: exe }), 'utf8');
         await fs.promises.rename(staged, adbSelectionFile);
+        lastForward = null;
+        watchedAdb = '';
         selectedAdb = exe;
         return { path: exe };
     } catch (error) {
-        return { error: error.stderr?.trim() || error.message };
+        const raw = error.stderr?.trim() || error.message;
+        return failure(raw, useDownload ? 'ADB_DOWNLOAD' : 'ADB_CHECK');
     } finally {
         adbChanging = false;
     }
@@ -413,6 +457,7 @@ async function updateUsbDevices() {
         failedDiscovery = '';
         for (const [serial, device] of usbDevices) {
             if (!adbChanged && seen.has(serial) && seen.get(serial) === device.transport) continue;
+            if (lastForward?.serial === serial) lastForward = null;
             usbDevices.delete(serial);
             publishUsbMeasurement(serial, null);
             changed = true;
@@ -438,24 +483,24 @@ async function updateUsbDevices() {
 }
 
 function runUsbAutomation() {
-    if (quitRequested || adbChanging || driverChanging) return;
+    if (sleeping || quitRequested || adbChanging || driverChanging) return;
     const target = autoConnectEnabled ? usbDevices.get(autoConnectSerial) : undefined;
     if (target && activeStreamSerial === target.serial && activeUsbDevice === target) target.attempted = true;
     const replacing = hostProcess && activeHostReconnect && target?.serial === activeStreamSerial &&
         activeUsbDevice && activeUsbDevice !== target;
-    const canStart = target && !target.attempted && ((!hostProcess && streamStatus === 'idle') || replacing);
+    const canStart = target && target.serial !== resumeBlocked && !target.attempted && ((!hostProcess && streamStatus === 'idle') || replacing);
     const pending = [...usbDevices.values()].filter(item => !item.measured);
     const device = (canStart && !target.measured && target) || pending.find(item => item.selected) ||
         pending[0];
     if (canStart && target.measured && !usbTests.has(target.serial)) {
         target.attempted = true;
         const config = {
-            ...currentConfig, serial: target.serial, display: null, displayName: '', autoResolution: true
+            ...currentConfig, serial: target.serial, input: inputFor(target.serial), display: null, displayName: '', autoResolution: true
         };
         sendToWindow('stream-event', { type: 'auto-start', serial: target.serial, config });
         void startHostProcess(config, false, target).then(result => {
             if (!result.success && !result.cancelled) {
-                sendToWindow('stream-status', { status: 'error', message: result.error });
+                sendToWindow('stream-status', { status: 'error', message: result.error, issue: result.issue });
             }
         });
     }
@@ -521,42 +566,48 @@ async function getDeviceSnapshot(passive = false) {
     if (!adb) return { devices: [], states: [], error: t('未找到 ADB') };
     try {
         const snapshot = await discover(adb, passive);
-        if (adb === getAdbPath()) return snapshot;
+        if (adb === getAdbPath()) {
+            for (const d of snapshot.devices) knownSerials.add(d.serial);
+            return { ...snapshot, devices: snapshot.devices.map(device =>
+                ({ ...device, savedInput: inputFor(device.serial) })) };
+        }
         return { devices: [], states: [], error: t('正在配置 ADB，请稍后再启动。') };
     } catch (error) {
         if (adb === getAdbPath()) failedDiscovery = adb;
-        return { devices: [], states: [], error: error.stderr?.trim() || error.message };
+        const problem = failure(error.stderr?.trim() || error.message, 'ADB_CHECK');
+        return { devices: [], states: [], issue: problem.issue, error: problem.error };
     }
 }
 
 async function checkClientInstalled(serial) {
     try {
-        const { stdout } = await runAdb(serial, ['shell', 'dumpsys', 'package', CLIENT_PACKAGE]);
+        knownSerials.add(serial);
+        const { stdout } = await runAdb(serial, ['shell',
+            'getprop ro.build.version.sdk; getprop ro.build.version.release; dumpsys package ' + CLIENT_PACKAGE]);
+        const [sdk, release] = stdout.trim().split(/\r?\n/);
         const installedVersion = stdout.match(/^\s*versionName=(\S+)/m)?.[1];
         const installedCode = stdout.match(/^\s*versionCode=(\d+)/m)?.[1];
         const previousBuild = installedCode && Number(installedCode) < clientVersionCode;
-        return { installed: Boolean(installedVersion), version: installedVersion,
+        return { installed: Boolean(installedVersion), version: installedVersion, sdk: Number(sdk), release, newer: Number(installedCode) > clientVersionCode,
             update: Boolean(installedVersion && (installedVersion !== clientVersion || previousBuild)) };
     } catch (e) {
-        return { installed: false, error: e.stderr?.trim() || e.message };
+        return { installed: false, ...failure(e.stderr?.trim() || e.message, 'ADB_CHECK') };
     }
 }
 
 async function installClientApk(serial) {
     const apk = getApkPath();
+    const state = await checkClientInstalled(serial);
+    if (state.sdk > 0 && state.sdk < 26) return failure('', 'ANDROID_OLD');
+    if (state.newer) return failure('', 'APP_NEWER');
     if (!apk) return { success: false, error: t('未找到 Android APK。') };
     try {
         await installApk(runAdb, serial, apk);
         return { success: true, message: t('Android 应用安装成功') };
     } catch (e) {
         const detail = e.stderr?.trim() || e.stdout?.trim() || e.message;
-        if (detail.includes('INSTALL_FAILED_USER_RESTRICTED')) {
-            return { success: false, error: t('请在 Android 上确认通过 USB 安装，然后重试。') };
-        }
-        if (detail.includes('INSTALL_FAILED_UPDATE_INCOMPATIBLE')) {
-            return { success: false, error: t('Android 已安装不同签名的版本。请使用原签名构建，或在设备上卸载旧版后重试。') };
-        }
-        return { success: false, error: detail };
+        return failure(detail, 'APP_INSTALL');
+
     }
 }
 
@@ -602,12 +653,19 @@ async function testUsbSpeed(run) {
         const file = path.join(dir, 'speedtest.bin');
         await fs.promises.writeFile(file, await promisify(randomBytes)(bytes));
         const started = process.hrtime.bigint();
-        await run(['push', '-Z', file, remote], 12000);
+        try {
+            await run(['push', '-Z', file, remote], 12000);
+        } catch (e) {
+            const output = [e.stdout, e.stderr, e.message].join('\n');
+            if (e.killed || !/unknown option|unrecognized option|invalid option|usage:.*push/i.test(output)) throw e;
+            record('USB_LEGACY', 'push without -Z');
+            await run(['push', file, remote], 12000);
+        }
         const seconds = Number(process.hrtime.bigint() - started) / 1e9;
         const speedMbps = bytes * 8 / seconds / 1_000_000;
         return { success: true, speedMbps };
     } catch (e) {
-        return { success: false, error: e.stderr?.trim() || e.message };
+        return failure(e.stderr?.trim() || e.message, 'ADB_SPEED');
     } finally {
         if (dir) {
             await Promise.allSettled([
@@ -838,6 +896,9 @@ function releaseHost() {
 async function startHostProcess(config, resume = false, automaticDevice) {
     if (adbChanging) return { success: false, error: t('正在配置 ADB，请稍后再启动。') };
     if (driverChanging) return { success: false, error: t('正在更新虚拟显示驱动，请稍后再启动。') };
+    if (sleeping) return { success: false, cancelled: true };
+    if (!automaticDevice) resumeBlocked = '';
+    lastAttempt = config;
     const id = ++requestId;
     streamStatus = 'connecting';
     updateTrayMenu();
@@ -846,11 +907,13 @@ async function startHostProcess(config, resume = false, automaticDevice) {
 
     if (!automaticDevice) currentConfig = { ...currentConfig, ...config };
     const exe = getHostExePath();
-    const failed = error => {
+    const failed = (error, issue) => {
         if (id !== requestId) return { success: false, cancelled: true };
         streamStatus = 'idle';
         updateTrayMenu();
-        return { success: false, error };
+        lastStage = issue || 'START';
+        record(lastStage, error);
+        return { success: false, error, issue };
     };
     if (!fs.existsSync(exe)) return failed(t('未找到 Host，请构建 Host 或运行完整发行包。'));
     if (!getAdbPath()) return failed(t('未找到 ADB，请在连接页设置。'));
@@ -868,19 +931,22 @@ async function startHostProcess(config, resume = false, automaticDevice) {
     }
     const { devices } = detected;
     if (id !== requestId || quitRequested) return { success: false, cancelled: true };
-    if (detected.error) return failed(t('ADB 检查失败 · {error}', { error: detected.error }));
+    if (detected.error) {
+        return failed(detected.error, detected.issue);
+    }
     const serial = config.serial || (devices.find(d => d.is_tablet) || devices[0])?.serial;
     if (!serial) {
-        if (detected.states.includes('unauthorized')) return failed(t('请在 Android 上允许 USB 调试。'));
-        if (detected.states.includes('offline')) return failed(t('ADB 设备离线，请重新连接 USB。'));
+        if (detected.states.includes('unauthorized')) return failed(t('请在 Android 上允许 USB 调试。'), 'ADB_AUTH');
+        if (detected.states.includes('offline')) return failed(t('ADB 设备离线，请重新连接 USB。'), 'ADB_OFFLINE');
         return failed(t('请连接并授权 Android 设备，然后刷新设备列表。'));
     }
 
     if (!resume) {
         const check = await checkClientInstalled(serial);
         if (id !== requestId || quitRequested) return { success: false, cancelled: true };
-        if (check.error) return failed(t('Android 应用检查失败 · {error}', { error: check.error }));
-        if (check.update) return failed(t('Android 应用版本不匹配，请在连接页更新。'));
+        if (check.error) return failed(check.error, check.issue);
+        const issue = check.sdk > 0 && check.sdk < 26 ? 'ANDROID_OLD' : check.newer ? 'APP_NEWER' : check.update ? 'APP_UPDATE' : '';
+        if (issue) return failed(issues.explain(issue, language).message, issue);
         if (automaticDevice && !check.installed) {
             return failed(t('自动连接需要提前安装 Android 应用。'));
         }
@@ -888,7 +954,7 @@ async function startHostProcess(config, resume = false, automaticDevice) {
             sendToWindow('stream-event', { type: 'state', status: 'connecting', phase: 'installing', message: t('正在安装 Android 应用') });
             const installed = await installClientApk(serial);
             if (id !== requestId || quitRequested) return { success: false, cancelled: true };
-            if (!installed.success) return failed(installed.error);
+            if (!installed.success) return failed(installed.error, installed.issue);
             sendToWindow('client-installed', serial);
         }
     }
@@ -934,18 +1000,21 @@ async function startHostProcess(config, resume = false, automaticDevice) {
     if (automaticDevice) args.push('--match-virtual-mode');
     if (config.trace === true) args.push('--trace');
     if (config.disconnectVirtualDisplay === true) args.push('--disconnect-virtual-display');
+    // Recheck after async discovery in case the selected device changed.
+    if (!resume) config = { ...config, input: inputFor(serial) };
     if (config.input === true) args.push('--input');
     activeStreamSerial = serial;
     activeUsbDevice = attached;
     activeHostReconnect = hostReconnect;
     if (managedReconnect) managedReconnect.attempted = true;
     activeStreamDeviceName = '';
-    activeHostConfig = { ...config, serial };
+    lastAttempt = activeHostConfig = { ...config, serial };
     latestStats = {};
     const options = hostOptions();
     const child = spawn(exe, args, { cwd: options.cwd, env: options.env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     hostProcess = child;
-    let automaticFailure = '';
+    knownSerials.add(serial);
+    let automaticFailure = '', issue = '';
     let disconnected = false;
     let established = false;
     if (automaticDevice) sendToWindow('stream-event', { type: 'auto-mode', config });
@@ -970,9 +1039,26 @@ async function startHostProcess(config, resume = false, automaticDevice) {
                     addSample(performanceReport.bitrateChanges, { at: new Date().toISOString(), mbps: data.bitrate }, 900);
             }
             const request = pendingSettings.get(name);
-            if (request?.session === data.session && request.value === data[name]) request.finish(data.success === true);
+            if (request?.session === data.session && request.value === data[name]) {
+                if (name === 'input' && data.success === true) rememberInput(serial, data.input);
+                request.finish(data.success === true);
+            }
         } else if (data.type === 'state') {
-            if (automaticDevice && data.status === 'error') automaticFailure ||= data.message;
+            if (data.status !== 'stopped') {
+                lastStage = data.code || data.status;
+                record(lastStage, data.message);
+            }
+            if (data.status === 'connecting') {
+                automaticFailure = issue = '';
+                lastForward = { serial, state: 'pending' };
+            }
+            if (data.status === 'launching_app') lastForward = { serial, state: 'ok' };
+            if (data.status === 'error') {
+                issue = data.code || 'UNKNOWN';
+                automaticFailure = issues.explain(issue, language).message;
+                if (issue.startsWith('ADB_')) lastForward = { serial, state: 'failed' };
+            }
+            if (data.status === 'streaming' || data.status === 'waiting_device') automaticFailure = issue = '';
             if (data.status === 'disconnected') disconnected = true;
             if (data.status === 'streaming') {
                 established = true;
@@ -1025,7 +1111,7 @@ async function startHostProcess(config, resume = false, automaticDevice) {
         }
         sendToWindow('stream-event', data);
     });
-    child.stderr.on('data', data => console.error('[Host]', data.toString()));
+    readline.createInterface({ input: child.stderr }).on('line', line => record('Host', line));
     child.once('error', error => {
         if (hostProcess !== child) return;
         failed(error.message);
@@ -1036,7 +1122,7 @@ async function startHostProcess(config, resume = false, automaticDevice) {
         finishPendingSettings();
         endReport();
         hostProcess = null;
-        if (managedReconnect && established && disconnected && config.autoReconnect !== false) {
+        if (managedReconnect && !issue && established && disconnected && config.autoReconnect !== false) {
             managedReconnect.attempted = false;
         }
         activeStreamSerial = '';
@@ -1044,7 +1130,11 @@ async function startHostProcess(config, resume = false, automaticDevice) {
         streamStatus = 'idle';
         latestStats = {};
         updateTrayMenu();
-        sendToWindow('stream-status', { status: code || automaticFailure ? 'error' : 'stopped', code,
+        if (code && !issue) {
+            record('HOST_EXIT', String(code));
+            issue = 'UNKNOWN';
+        }
+        sendToWindow('stream-status', { status: code || automaticFailure ? 'error' : 'stopped', code, issue,
             message: automaticFailure || (code ? t('Host 退出，代码 {code}', { code }) : undefined) });
     });
     return { success: true };
@@ -1080,6 +1170,38 @@ app.setPath('userData', profileDirectory);
 const managedAdbDirectory = path.join(profileDirectory, 'adb', 'platform-tools');
 const adbSelectionFile = path.join(profileDirectory, 'adb-selection.json');
 const automationFile = path.join(profileDirectory, 'usb-automation.json');
+// The login/USB watcher can start a stream before the renderer has loaded.
+// Only devices explicitly enabled by the user may send touch or pen input.
+const inputFile = path.join(profileDirectory, 'input-devices.json');
+const inputDevices = new Set();
+const inputKey = serial => require('node:crypto').createHash('sha256').update(serial).digest('hex');
+try {
+    const keys = JSON.parse(fs.readFileSync(inputFile, 'utf8'));
+    if (Array.isArray(keys)) {
+        for (const key of keys) if (typeof key === 'string' && /^[a-f0-9]{64}$/.test(key)) inputDevices.add(key);
+    }
+} catch (error) {
+    if (error.code !== 'ENOENT') record('INPUT_PREFS', 'Could not read touch preferences');
+}
+function inputFor(serial) {
+    return Boolean(serial && inputDevices.has(inputKey(serial)));
+}
+function rememberInput(serial, enabled) {
+    if (!serial || typeof enabled !== 'boolean') return false;
+    const key = inputKey(serial);
+    if (enabled === inputDevices.has(key)) return true;
+    if (enabled) inputDevices.add(key);
+    else inputDevices.delete(key);
+    try {
+        fs.writeFileSync(inputFile + '.tmp', JSON.stringify([...inputDevices]), 'utf8');
+        fs.renameSync(inputFile + '.tmp', inputFile);
+        return true;
+    } catch (error) {
+        record('INPUT_PREFS', error.code || 'Write failed');
+        sendToWindow('stream-event', { type: 'input-save-failed' });
+        return false;
+    }
+}
 try {
     const prefs = JSON.parse(fs.readFileSync(automationFile, 'utf8'));
     if (typeof prefs.serial === 'string') autoConnectSerial = prefs.serial;
@@ -1111,18 +1233,38 @@ if (!gotTheLock) {
         createTray();
 
         powerMonitor.on('suspend', () => {
-            if (hostProcess) sleepIfStreaming(runAdb, activeHostConfig, streamStatus).catch(() => {});
+            if (sleeping) return;
+            sleeping = true;
+            if (!hostProcess && streamStatus === 'connecting') {
+                ++requestId;
+                streamStatus = 'idle';
+                sendToWindow('stream-status', { status: 'stopped' });
+            }
+            if (hostProcess) {
+                sleepIfStreaming(runAdb, activeHostConfig, streamStatus)
+                    .then(sent => record('SUSPEND', sent ? 'sleep requested' : 'skipped'))
+                    .catch(e => record('SUSPEND', 'focus check or sleep failed: ' + (e.code || 'timeout')));
+                if (activeHostConfig?.autoReconnect === false) resumeBlocked = activeStreamSerial;
+            }
             suspendedStream = hostProcess && activeHostConfig?.autoReconnect !== false
                 ? { requestId, config: activeHostConfig } : null;
+            // Stop the previous reconnect loop before USB returns. Do not force-stop Android.
+            if (hostProcess) {
+                void releaseHost();
+                activeStreamSerial = '';
+                streamStatus = 'idle';
+                if (!suspendedStream) sendToWindow('stream-status', { status: 'stopped' });
+            }
         });
         powerMonitor.on('resume', async () => {
+            sleeping = false;
             const resume = suspendedStream;
             suspendedStream = null;
             if (!resume || resume.requestId !== requestId || quitRequested) return;
             sendToWindow('stream-event', { type: 'state', status: 'connecting', phase: 'resuming', message: t('正在恢复休眠前的串流') });
             const result = await startHostProcess(resume.config, true);
             if (!result.success && !result.cancelled) {
-                sendToWindow('stream-status', { status: 'error', message: result.error });
+                sendToWindow('stream-status', { status: 'error', message: result.error, issue: result.issue });
             }
         });
 
@@ -1162,6 +1304,9 @@ if (!gotTheLock) {
         handle('set-bitrate', (event, bitrate) =>
             Number.isInteger(bitrate) && bitrate >= 1 && bitrate <= 300 && setLiveSetting('bitrate', bitrate));
         handle('set-input', (event, enabled) => typeof enabled === 'boolean' && setLiveSetting('input', enabled));
+        on('remember-input', (event, serial, enabled) => {
+            if (typeof serial === 'string' && knownSerials.has(serial)) rememberInput(serial, enabled);
+        });
         handle('start-stream', (event, config) => startHostProcess(config));
         handle('stop-stream', () => stopHostProcess());
         handle('restart-stream', (event, config) => startHostProcess(config));
@@ -1198,6 +1343,7 @@ if (!gotTheLock) {
             fs.writeFileSync(temporary, JSON.stringify({ serial, enabled }), 'utf8');
             fs.renameSync(temporary, automationFile);
             if (serial !== autoConnectSerial || enabled !== autoConnectEnabled) {
+                resumeBlocked = '';
                 const device = usbDevices.get(serial);
                 if (device) device.attempted = false;
             }
@@ -1219,6 +1365,11 @@ if (!gotTheLock) {
         handle('download-adb', () => changeAdb(true));
         handle('open-adb-download-page', () => shell.openExternal(platformToolsPage));
         handle('export-performance-report', exportPerformanceReport);
+        handle('codec-info', () => diagnostic.codec(getHostExePath()).catch(() => ({ issue: 'UNKNOWN' })));
+        handle('adb-info', async () => ({ ...await diagnostic.adbInfo(getAdbPath(), managedAdbDirectory, selectedAdb), lastForward }));
+        handle('open-nvidia', () => shell.openExternal('https://www.nvidia.com/drivers/'));
+        handle('diagnostics', (_, ...args) => exportDiagnostics(...args));
+        on('clear-details', () => { details.length = 0; lastStage = ''; });
         handle('get-gpu-info', async () => {
             const displays = await queryHost('--list-displays', 'displays');
             const display = displays.find(d => !d.isVirtual && d.adapter?.includes('NVIDIA'));

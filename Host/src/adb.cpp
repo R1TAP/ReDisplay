@@ -165,9 +165,15 @@ static bool IsValidSerial(const std::string& serial) {
 
 int AdbManager::SetupPortForward(const std::string& serial, int hostPort, const std::string& endpoint) {
     std::string output;
+    forwardError = "ADB_FORWARD";
     if (!IsValidSerial(serial) ||
         !ExecuteCommand("-s " + serial + " forward --no-rebind tcp:" + std::to_string(hostPort) +
                         " localabstract:" + endpoint, output)) {
+        if (output.find("unauthorized") != std::string::npos) forwardError = "ADB_AUTH";
+        else if (output.find("offline") != std::string::npos) forwardError = "ADB_OFFLINE";
+        else if (output.find("cannot bind") != std::string::npos || output.find("cannot rebind") != std::string::npos) forwardError = "ADB_BIND";
+        else if (output.find("unknown option") != std::string::npos || output.find("usage:") != std::string::npos ||
+                 output.find("unknown command") != std::string::npos) forwardError = "ADB_OPTIONS";
         std::cerr << "[ADB] Forward failed: " << output << '\n';
         return 0;
     }
@@ -181,6 +187,23 @@ int AdbManager::SetupPortForward(const std::string& serial, int hostPort, const 
         if (error == std::errc{} && end == line.data() + line.size() &&
             assignedPort > 0 && assignedPort <= 65535) return assignedPort;
     }
+    // Some clients create the mapping but omit the assigned port on stdout.
+    // Only accept the exact serial and our random endpoint. Never replace a shared mapping.
+    std::string listing;
+    if (ExecuteCommand("-s " + serial + " forward --list", listing)) {
+        std::istringstream rows(listing);
+        while (std::getline(rows, line)) {
+            std::istringstream fields(line);
+            std::string device, local, remote;
+            if (!(fields >> device >> local >> remote) || device != serial ||
+                remote != "localabstract:" + endpoint || !local.starts_with("tcp:")) continue;
+            int port = 0;
+            const auto end = local.data() + local.size();
+            const auto parsed = std::from_chars(local.data() + 4, end, port);
+            if (parsed.ec == std::errc{} && parsed.ptr == end && port > 0 && port <= 65535) return port;
+        }
+    }
+    forwardError = "ADB_PORT";
     std::cerr << "[ADB] Forward did not report the allocated port: " << output << '\n';
     return 0;
 }
@@ -203,4 +226,11 @@ bool AdbManager::LaunchClientApp(const std::string& serial, const std::string& e
         output.find("Status: ok") != std::string::npos) return true;
     std::cerr << "[ADB] Android launch failed" << '\n';
     return false;
+}
+
+void AdbManager::ReportFailure(const std::string& serial, const std::string& endpoint, const std::string& code) {
+    if (!IsValidSerial(serial) || endpoint.empty() || code.empty()) return;
+    std::string output;
+    ExecuteCommand("-s " + serial + " shell am broadcast --receiver-registered-only -a com.redisplay.client.FAILURE "
+        "-p com.redisplay.client.v120demo --es endpoint " + endpoint + " --es code " + code, output, 1800);
 }

@@ -47,7 +47,7 @@ Copy-Item -LiteralPath $hostExe -Destination "$target\resources\bin"
 Copy-Item -LiteralPath "$root\Host\config.default.ini" -Destination "$target\resources\bin\config.ini"
 Copy-Item -LiteralPath $apk -Destination "$target\resources\Client"
 Copy-Item -LiteralPath "$root\Driver" -Destination "$target\resources" -Recurse
-Copy-Item -LiteralPath "$root\GUI\main.js", "$root\GUI\adb-tools.js", "$root\GUI\discovery.js", "$root\GUI\preload.js", "$root\GUI\i18n.js", "$root\GUI\profiles.js", "$root\GUI\telemetry.js",
+Copy-Item -LiteralPath "$root\GUI\main.js", "$root\GUI\diagnostics.js", "$root\GUI\adb-tools.js", "$root\GUI\discovery.js", "$root\GUI\preload.js", "$root\GUI\i18n.js", "$root\GUI\profiles.js", "$root\GUI\telemetry.js",
     "$root\GUI\package.json", "$root\GUI\src" -Destination "$target\resources\app" -Recurse
 foreach ($asset in 'icon.ico', 'icon.png', 'tray.ico', 'tray.png') {
     Copy-Item -LiteralPath "$root\GUI\assets\$asset" -Destination "$target\resources\app\assets"

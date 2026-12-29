@@ -17,4 +17,9 @@
     <string name="notification_title">ReDisplay wired display</string>
     <string name="unlock">Unlock the device to use touch control.</string>
     <string name="connection_failed">Connection failed</string>
+    <string name="host_problem">See diagnostics on the PC</string>
+    <string name="host_driver">Update the NVIDIA driver on the PC</string>
+    <string name="host_encoder">Check the PC video encoder</string>
+    <string name="host_display">Check display settings on the PC</string>
+    <string name="host_decoder">Decoder not ready. Try a lower resolution</string>
 </resources>

@@ -8,6 +8,7 @@
     <link rel="stylesheet" href="styles.css">
     <script src="../i18n.js" defer></script>
     <script src="../profiles.js" defer></script>
+    <script src="issues.js" defer></script>
     <script src="renderer.js" defer></script>
 </head>
 <body>
@@ -79,6 +80,13 @@
                         <button id="btn-apply-settings" class="filled-button small" data-t="应用更改">应用更改</button>
                     </div>
                 </div>
+                <div id="issue-banner" role="alert" hidden>
+                    <span id="issue-text"></span>
+                    <div class="inline-actions">
+                        <button id="issue-action" class="text-button"></button>
+                        <button id="issue-details" class="text-button" data-t="查看详情">查看详情</button>
+                    </div>
+                </div>
                 <p id="stream-feedback" class="stream-feedback" role="status" hidden></p>
                 <section id="reconfig-confirm-banner" class="reconfig-banner" aria-labelledby="reconfig-title" hidden>
                     <div>
@@ -117,12 +125,12 @@
                     <section class="page-section">
                         <h2 data-t="连接检查">连接检查</h2>
                         <label class="check-row switch-row input-row" for="switch-input">
-                            <span id="label-input" data-t="触控支持">触控支持</span>
+                            <span id="label-input" data-t="触控与笔支持">触控与笔支持</span>
                             <span id="input-hint" class="check-result warning" role="status" data-t="请解锁设备以使用触控。" hidden>请解锁设备以使用触控。</span>
                             <input id="switch-input" type="checkbox" role="switch" aria-labelledby="label-input">
                         </label>
                         <div class="check-row">
-                            <span>ADB</span>
+                            <span>Android ADB</span>
                             <span class="check-result"><span id="dot-adb" class="health-dot" aria-hidden="true"></span><span id="val-adb" role="status"></span></span>
                             <button id="btn-status-adb" class="text-button" data-t="设置 ADB">设置 ADB</button>
                         </div>
@@ -137,7 +145,12 @@
                             <button id="btn-status-driver" class="text-button" hidden data-t="安装">安装</button>
                         </div>
                         <div class="check-row">
-                            <span data-t="USB 测速">USB 测速</span>
+                            <span data-t="默认编解码器">默认编解码器</span>
+                            <span class="check-result"><span id="dot-codec" class="health-dot" aria-hidden="true"></span><span id="val-codec" role="status">NVENC</span></span>
+                            <button id="btn-status-codec" class="text-button" data-t="编码设置">编码设置</button>
+                        </div>
+                        <div class="check-row">
+                            <span data-t="USB 线材测速">USB 线材测速</span>
                             <span class="check-result"><span id="dot-usb" class="health-dot" aria-hidden="true"></span><span id="stat-usb-desc" role="status"></span></span>
                             <button id="btn-open-usb" class="text-button" disabled></button>
                         </div>
@@ -318,12 +331,17 @@
                     <section class="diagnostic-section" aria-labelledby="diagnostic-files-heading">
                         <div class="field-heading diagnostic-files-heading">
                             <h2 id="diagnostic-files-heading" data-t="报告与日志">报告与日志</h2>
-                            <button id="btn-export-report" class="outlined-button" disabled data-t="导出性能报告">导出性能报告</button>
+                            <div class="inline-actions report-actions">
+                                <button id="copy-diagnostics" class="text-button" data-t="复制诊断信息">复制诊断信息</button>
+                                <button id="save-diagnostics" class="outlined-button" data-t="导出诊断">导出诊断</button>
+                                <button id="btn-export-report" class="outlined-button" disabled data-t="导出性能报告">导出性能报告</button>
+                            </div>
                         </div>
                         <p id="report-status" class="field-hint" role="status"></p>
                         <details id="log-drawer">
                             <summary id="btn-toggle-log" data-t="运行日志">运行日志</summary>
-                            <div class="log-actions"><button id="btn-clear-log" class="text-button" data-t="清空日志">清空日志</button></div>
+                            <div class="log-actions"><button id="toggle-detail" class="text-button" aria-pressed="false" data-t="详细日志">详细日志</button><button id="btn-clear-log" class="text-button" data-t="清空日志">清空日志</button></div>
+                            <div id="log-detail" class="log-console" tabindex="0" hidden></div>
                             <div id="log-console" class="log-console" tabindex="0" data-label="串流运行日志"></div>
                         </details>
                     </section>
@@ -387,7 +405,7 @@
                             <input data-stream-setting id="switch-saver" type="checkbox" role="switch">
                         </div>
                         <label class="switch-row" for="switch-sleep">
-                            <span><span data-t="休眠时熄屏设备">休眠时熄屏设备</span></span>
+                            <span><span data-t="睡眠或休眠时熄屏设备">睡眠或休眠时熄屏设备</span></span>
                             <input data-stream-setting id="switch-sleep" type="checkbox" role="switch">
                         </label>
                         <label class="switch-row" for="switch-autoreconnect">
@@ -405,17 +423,51 @@
             </div>
         </main>
     </div>
+    <dialog id="app-dialog" aria-labelledby="app-title">
+        <h2 id="app-title" data-t="管理应用">管理应用</h2>
+        <dl class="info-lines">
+            <div><dt data-t="系统版本">系统版本</dt><dd id="app-os">—</dd></div>
+            <div><dt data-t="已安装版本">已安装版本</dt><dd id="app-installed">—</dd></div>
+            <div><dt data-t="配套版本">配套版本</dt><dd id="app-bundled">—</dd></div>
+        </dl>
+        <p class="field-hint" id="app-tip"></p>
+        <div class="inline-actions">
+            <button id="install-app" class="filled-button small"></button>
+            <form method="dialog"><button class="text-button" data-t="关闭">关闭</button></form>
+        </div>
+    </dialog>
+    <dialog id="codec-dialog" aria-labelledby="codec-title">
+        <h2 id="codec-title" data-t="编码设置">编码设置</h2>
+        <dl class="info-lines">
+            <div><dt data-t="硬件编码器">硬件编码器</dt><dd id="codec-name">—</dd></div>
+            <div><dt data-t="视频格式">视频格式</dt><dd id="codec-format">—</dd></div>
+            <div><dt data-t="驱动支持的接口">驱动支持的接口</dt><dd id="codec-api">—</dd></div>
+            <div><dt data-t="所需接口">所需接口</dt><dd id="codec-required">—</dd></div>
+        </dl>
+        <p class="field-hint" id="codec-tip"></p>
+        <div class="inline-actions"><button class="text-button" id="codec-refresh" data-t="重新检测">重新检测</button><button class="text-button" id="codec-link" data-t="NVIDIA 驱动下载">NVIDIA 驱动下载</button>
+            <form method="dialog"><button class="text-button" data-t="关闭">关闭</button></form>
+        </div>
+    </dialog>
     <dialog id="adb-dialog" aria-labelledby="adb-title">
         <h2 id="adb-title" data-t="设置 ADB">设置 ADB</h2>
+        <p id="adb-meta"></p>
+        <dl class="info-lines">
+            <div><dt data-t="设备授权">设备授权</dt><dd id="adb-auth">—</dd></div>
+            <div><dt data-t="文件传输">文件传输</dt><dd id="adb-transfer">—</dd></div>
+            <div><dt data-t="端口转发">端口转发</dt><dd id="adb-forward">—</dd></div>
+        </dl>
         <p id="adb-location" class="field-hint"></p>
-        <p data-t="已解压可直接选择 platform-tools 文件夹。下载后会自动配置并刷新设备。">已解压可直接选择 platform-tools 文件夹。下载后会自动配置并刷新设备。</p>
+        <p class="field-hint" data-t="可选择已解压的 Platform-Tools，或从 Google 下载。">可选择已解压的 Platform-Tools，或从 Google 下载。</p>
         <div class="adb-actions">
             <button id="btn-adb-folder" class="outlined-button" data-t="选择文件夹">选择文件夹</button>
             <button id="btn-adb-download" class="filled-button small" data-t="同意并下载">同意并下载</button>
         </div>
-        <p class="field-hint"><button id="btn-adb-link" class="text-button" data-t="查看 Google 下载页面与条款">查看 Google 下载页面与条款</button></p>
         <p id="adb-progress" class="field-hint" role="status"></p>
-        <form method="dialog"><button class="text-button" data-t="关闭">关闭</button></form>
+        <div class="inline-actions">
+            <button id="btn-adb-link" class="text-button" data-t="查看 Google 下载页面与条款">查看 Google 下载页面与条款</button>
+            <form method="dialog"><button class="text-button" data-t="关闭">关闭</button></form>
+        </div>
     </dialog>
 </body>
 </html>

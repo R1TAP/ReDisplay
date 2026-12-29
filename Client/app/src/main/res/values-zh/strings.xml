@@ -17,4 +17,9 @@
     <string name="notification_title">ReDisplay 有线副屏</string>
     <string name="unlock">请解锁设备以使用触控。</string>
     <string name="connection_failed">连接失败</string>
+    <string name="host_problem">请查看电脑端诊断信息</string>
+    <string name="host_driver">请在电脑上更新 NVIDIA 驱动</string>
+    <string name="host_encoder">请检查电脑的硬件编码器</string>
+    <string name="host_display">请检查电脑的显示设置</string>
+    <string name="host_decoder">解码未就绪，请尝试降低分辨率</string>
 </resources>

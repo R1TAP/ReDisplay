@@ -14,6 +14,18 @@ NvEncoderD3D11::~NvEncoderD3D11() {
     Destroy();
 }
 
+// NVENC returns (major << 4) | minor, not the structure version bit layout.
+unsigned NvEncoderD3D11::MaxApi() {
+    const auto dll = LoadLibraryExW(L"nvEncodeAPI64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dll) return 0;
+    auto query = reinterpret_cast<decltype(&NvEncodeAPIGetMaxSupportedVersion)>(
+        GetProcAddress(dll, "NvEncodeAPIGetMaxSupportedVersion"));
+    uint32_t api = 0;
+    if (query && query(&api) != NV_ENC_SUCCESS) api = 0;
+    FreeLibrary(dll);
+    return api;
+}
+
 bool NvEncoderD3D11::Initialize(ID3D11Device* pDevice, int width, int height, int fps, int bitrateMbps, std::string_view profile) {
     Destroy();
 
@@ -23,6 +35,13 @@ bool NvEncoderD3D11::Initialize(ID3D11Device* pDevice, int width, int height, in
     m_fps = fps;
     m_bitrateMbps = bitrateMbps;
 
+    failure = "ENC_DLL";
+    const auto api = MaxApi();
+    if (api && api < (NVENCAPI_MAJOR_VERSION << 4 | NVENCAPI_MINOR_VERSION)) {
+        failure = "ENC_VERSION";
+        std::cerr << "[NVENC] Max API " << (api >> 4) << "." << (api & 15) << " required 13.1\n";
+        return false;
+    }
     m_hNvEnc = LoadLibraryExW(L"nvEncodeAPI64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!m_hNvEnc) {
         std::cerr << "[NVENC] Failed to load nvEncodeAPI64.dll" << std::endl;
@@ -35,10 +54,22 @@ bool NvEncoderD3D11::Initialize(ID3D11Device* pDevice, int width, int height, in
         return false;
     }
 
+    auto classify = [this](NVENCSTATUS status) {
+        switch (status) {
+        case NV_ENC_ERR_INVALID_VERSION: failure = "ENC_API"; break;
+        case NV_ENC_ERR_NO_ENCODE_DEVICE:
+        case NV_ENC_ERR_UNSUPPORTED_DEVICE: failure = "ENC_DEVICE"; break;
+        case NV_ENC_ERR_OUT_OF_MEMORY:
+        case NV_ENC_ERR_ENCODER_BUSY: failure = "ENC_BUSY"; break;
+        case NV_ENC_ERR_UNSUPPORTED_PARAM: failure = "ENC_PARAM"; break;
+        default: failure = "ENC_INIT";
+        }
+    };
     m_nvList.version = NV_ENCODE_API_FUNCTION_LIST_VER;
     NVENCSTATUS status = pfnCreateInstance(&m_nvList);
     if (status != NV_ENC_SUCCESS) {
         std::cerr << "[NVENC] NvEncodeAPICreateInstance error: " << status << std::endl;
+        classify(status);
         return false;
     }
 
@@ -52,6 +83,7 @@ bool NvEncoderD3D11::Initialize(ID3D11Device* pDevice, int width, int height, in
     status = m_nvList.nvEncOpenEncodeSessionEx(&openParams, &m_hEncoder);
     if (status != NV_ENC_SUCCESS || !m_hEncoder) {
         std::cerr << "[NVENC] nvEncOpenEncodeSessionEx error: " << status << std::endl;
+        classify(status);
         return false;
     }
 
@@ -65,6 +97,7 @@ bool NvEncoderD3D11::Initialize(ID3D11Device* pDevice, int width, int height, in
                                                   NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, &presetConfig);
     if (status != NV_ENC_SUCCESS) {
         std::cerr << "[NVENC] nvEncGetEncodePresetConfigEx error: " << status << std::endl;
+        classify(status);
         return false;
     }
 
@@ -124,6 +157,7 @@ bool NvEncoderD3D11::Initialize(ID3D11Device* pDevice, int width, int height, in
     status = m_nvList.nvEncInitializeEncoder(m_hEncoder, &initParams);
     if (status != NV_ENC_SUCCESS) {
         std::cerr << "[NVENC] nvEncInitializeEncoder error: " << status << std::endl;
+        classify(status);
         return false;
     }
 
@@ -136,6 +170,7 @@ bool NvEncoderD3D11::Initialize(ID3D11Device* pDevice, int width, int height, in
     status = m_nvList.nvEncCreateBitstreamBuffer(m_hEncoder, &createBuffer);
     if (status != NV_ENC_SUCCESS) {
         std::cerr << "[NVENC] nvEncCreateBitstreamBuffer error: " << status << std::endl;
+        classify(status);
         return false;
     }
     m_bitstreamBuffer = createBuffer.bitstreamBuffer;

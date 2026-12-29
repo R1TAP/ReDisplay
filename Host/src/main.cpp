@@ -89,6 +89,16 @@ static void ReportState(bool gui, std::string_view status, const std::string& me
     }
 }
 
+// Written only by the main session loop. Keep the first actionable cause.
+static std::string failureCode, failureEndpoint;
+static void Problem(bool gui, const std::string& code, const std::string& message) {
+    if (!failureCode.empty()) return;
+    failureCode = code;
+    if (gui) std::cout << "{\"type\":\"state\",\"status\":\"error\",\"code\":\"" << code
+        << "\",\"message\":\"" << EscapeJson(message) << "\"}" << std::endl;
+    else ReportState(false, "error", message);
+}
+
 static std::set<std::tuple<DWORD, DWORD, DWORD>> GetVirtualModes(const DisplayInfo& display) {
     std::set<std::tuple<DWORD, DWORD, DWORD>> modes;
     if (display.isVirtual) {
@@ -378,7 +388,7 @@ static DisplayInfo ConfigureDisplay(const Settings& config, DisplayModeRestore& 
     if (!modeFps) modeFps = firstModeFps;
     if (!modeFps) {
         if (config.matchVirtualMode) {
-            ReportState(config.gui, "error", "No virtual display mode matches the Android screen orientation. Run Fit device before using auto-connect.");
+            Problem(config.gui, "DISPLAY_FIT", "No virtual display mode matches the Android screen orientation. Run Fit device before using auto-connect.");
             return {};
         }
         ReportState(config.gui, "mode_warning", "The requested resolution is unavailable. Using the current Windows mode.");
@@ -399,7 +409,7 @@ static DisplayInfo ConfigureDisplay(const Settings& config, DisplayModeRestore& 
     const LONG result = ChangeDisplaySettingsExW(display.deviceName.c_str(), &mode, nullptr, 0, nullptr);
     if (result != DISP_CHANGE_SUCCESSFUL) {
         if (config.matchVirtualMode && (display.width != targetWidth || display.height != targetHeight)) {
-            ReportState(config.gui, "error", "Windows could not apply the virtual display mode for auto-connect (" + std::to_string(result) + ")");
+            Problem(config.gui, "DISPLAY_MODE", "Windows could not apply the virtual display mode for auto-connect (" + std::to_string(result) + ")");
             return {};
         }
         ReportState(config.gui, "mode_warning", "Display mode change rejected (" + std::to_string(result) +
@@ -664,10 +674,10 @@ static void Stream(AdbManager& adb, const AdbDevice& android, Settings& config, 
     }
     ReportState(config.gui, "connecting", "Opening an ADB tunnel");
     SessionKey session;
-    if (!session.Generate()) { ReportState(config.gui, "error", "Session key generation failed"); return; }
+    if (!session.Generate()) { Problem(config.gui, "SESSION", "Session key generation failed"); return; }
     const ForwardedPort forward{ adb, android.serial, adb.SetupPortForward(android.serial, config.port, session.endpoint) };
     if (!forward.port) {
-        ReportState(config.gui, "error", "ADB port forward failed");
+        Problem(config.gui, adb.forwardError, "ADB port forward failed");
         return;
     }
     if (!g_running) return;
@@ -675,15 +685,16 @@ static void Stream(AdbManager& adb, const AdbDevice& android, Settings& config, 
     const bool warmLaunch = adb.LaunchClientApp(android.serial, session.endpoint, session.BootstrapKey(), config.saverSeconds);
     if (!g_running) return;
     if (!warmLaunch && !adb.LaunchClientApp(android.serial, session.endpoint, session.BootstrapKey(), config.saverSeconds, true)) {
-        ReportState(config.gui, "error", "ReDisplay could not start on Android");
+        Problem(config.gui, "APP_START", "ReDisplay could not start on Android");
         return;
     }
 
     if (!g_running) return;
+    failureEndpoint = session.endpoint;
     DisplayModeRestore restore;
     const auto display = ConfigureDisplay(config, restore, virtualDisplay);
     if (!display.hMonitor) {
-        ReportState(config.gui, "error", "The selected display is unavailable");
+        Problem(config.gui, "DISPLAY", "The selected display is unavailable");
         return;
     }
     const int requestedFps = config.fps > 0 ? config.fps : display.fps;
@@ -691,7 +702,7 @@ static void Stream(AdbManager& adb, const AdbDevice& android, Settings& config, 
     const int fps = display.isVirtual && !config.matchVirtualMode ? requestedFps : std::min(requestedFps, display.fps);
     auto device = CreateEncodeDevice();
     if (!device) {
-        ReportState(config.gui, "error", "Could not create a D3D11 device on an NVIDIA adapter");
+        Problem(config.gui, "GPU", "Could not create a D3D11 device on an NVIDIA adapter");
         return;
     }
 
@@ -701,7 +712,7 @@ static void Stream(AdbManager& adb, const AdbDevice& android, Settings& config, 
         sock.value = ConnectToClient(forward.port, session);
     }
     if (sock.value == INVALID_SOCKET) {
-        ReportState(config.gui, "error", "Could not connect to the Android receiver");
+        Problem(config.gui, "RECEIVER", "Could not connect to the Android receiver");
         return;
     }
 
@@ -785,25 +796,29 @@ static void Stream(AdbManager& adb, const AdbDevice& android, Settings& config, 
         }
     }
     if (!captureReady) {
-        ReportState(config.gui, "error", "Screen capture initialization failed");
+        Problem(config.gui, "CAPTURE", "Screen capture initialization failed");
         return;
     }
 
     const int width = capture.GetWidth();
     const int height = capture.GetHeight();
     if (!encoder.Initialize(device.get(), width, height, fps, config.bitrate, config.profile)) {
-        ReportState(config.gui, "error", "NVENC encoder initialization failed");
+        Problem(config.gui, encoder.failure, "NVENC encoder initialization failed");
         return;
     }
     const PacketHeader header{ htonl(REDISPLAY_MAGIC), PACKET_TYPE_CONFIG, static_cast<uint8_t>(config.input), htons(config.trace ? CLIENT_TRACE_V1 : CLIENT_TELEMETRY_V1), 0, htonl(sizeof(ConfigPayload)) };
     const ConfigPayload payload{ htonl(width), htonl(height), htonl(fps) };
-    if (!SendPacket(sock.value, header, &payload, sizeof(payload)) || !control.WaitForReady(sock.value)) {
-        if (g_running) ReportState(config.gui, "error", "Android decoder did not become ready");
+    if (!SendPacket(sock.value, header, &payload, sizeof(payload))) {
+        if (g_running) Problem(config.gui, "LINK", "Failed to send stream configuration");
+        return;
+    }
+    if (!control.WaitForReady(sock.value)) {
+        if (g_running) Problem(config.gui, "DECODER", "Android decoder did not become ready");
         return;
     }
     sender.Start();
     if (!capture.Start()) {
-        ReportState(config.gui, "error", "Screen capture could not start");
+        Problem(config.gui, "CAPTURE_START", "Screen capture could not start");
         return;
     }
 
@@ -924,8 +939,8 @@ static void Stream(AdbManager& adb, const AdbDevice& android, Settings& config, 
     }
     capture.Stop();
     sender.Stop();
-    if (!encodeHealthy) ReportState(config.gui, "error", "NVENC stopped producing valid frames");
-    if (g_running) ReportState(config.gui, "disconnected", "Stream closed. Waiting to reconnect");
+    if (!encodeHealthy) Problem(config.gui, "ENC_STOP", "NVENC stopped producing valid frames");
+    if (g_running && encodeHealthy) ReportState(config.gui, "disconnected", "Stream closed. Waiting to reconnect");
 }
 
 int main(int argc, char* argv[]) {
@@ -933,6 +948,13 @@ int main(int argc, char* argv[]) {
     Settings config;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
+        if (arg == "--codec-info") {
+            auto device = CreateEncodeDevice();
+            const auto api = NvEncoderD3D11::MaxApi();
+            std::cout << "{\"device\":" << (device ? "true" : "false")
+                << ",\"api\":" << api << ",\"required\":" << ((NVENCAPI_MAJOR_VERSION << 4) | NVENCAPI_MINOR_VERSION) << "}\n";
+            return 0;
+        }
         if (arg == "--list-displays") { PrintDisplays(); return 0; }
         if (arg == "--list-devices") { PrintDevices(); return 0; }
         if (arg == "--list-usb-serials") { PrintUsbSerials(); return 0; }
@@ -947,23 +969,23 @@ int main(int argc, char* argv[]) {
             std::cout << (DisplayManager::IsVddDriverInstalled() ? "true" : "false") << std::endl;
             return 0;
         }
-        if (arg == "--version") { std::cout << "ReDisplay Host 1.3.7\n"; return 0; }
+        if (arg == "--version") { std::cout << "ReDisplay Host 1.3.8\n"; return 0; }
         if (arg == "--gui") config.gui = true;
     }
     if (!LoadSettings(argc, argv, config)) {
-        ReportState(config.gui, "error", "Invalid command-line or INI settings");
+        Problem(config.gui, "CONFIG", "Invalid command-line or INI settings");
         return 2;
     }
 
     AdbManager adb;
     if (adb.GetAdbPath().empty()) {
-        ReportState(config.gui, "error", "ADB not found");
+        Problem(config.gui, "ADB_MISSING", "ADB not found");
         return 1;
     }
 
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-        ReportState(config.gui, "error", "Winsock initialization failed");
+        Problem(config.gui, "SOCKET", "Winsock initialization failed");
         return 1;
     }
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
@@ -991,6 +1013,7 @@ int main(int argc, char* argv[]) {
         }).detach();
     }
 
+    unsigned attempts = 0;
     VirtualDisplaySession virtualDisplay{ {}, config.gui };
     while (g_running) {
         auto devices = adb.GetDevices();
@@ -1001,7 +1024,18 @@ int main(int argc, char* argv[]) {
         if (selected != devices.end() || (config.serial.empty() && !devices.empty())) {
             const auto& device = selected != devices.end() ? *selected : devices.front();
             config.serial = device.serial;
+            failureCode.clear();
+            failureEndpoint.clear();
+            const auto before = steady_clock::now();
             Stream(adb, device, config, virtualDisplay);
+            if (failureCode.empty() || steady_clock::now() - before > 60s) attempts = 0;
+            if (g_running && !failureCode.empty()) {
+                adb.ReportFailure(device.serial, failureEndpoint, failureCode);
+                const bool temporary = failureCode == "APP_START" || failureCode == "RECEIVER" ||
+                    failureCode == "LINK" || failureCode == "ADB_OFFLINE" || failureCode == "ADB_FORWARD" ||
+                    failureCode == "ENC_BUSY" || failureCode == "ENC_STOP" || failureCode == "DECODER";
+                if (!temporary || ++attempts >= 3) break;
+            }
         } else {
             ReportState(config.gui, "waiting_device", config.serial.empty() ?
                         "Waiting for an authorized Android device" : "Waiting for the selected Android device");
@@ -1014,5 +1048,5 @@ int main(int argc, char* argv[]) {
     winrt::uninit_apartment();
     WSACleanup();
     ReportState(config.gui, "stopped", "ReDisplay Host stopped");
-    return 0;
+    return failureCode.empty() || !g_running ? 0 : 2;
 }

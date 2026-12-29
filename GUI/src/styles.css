@@ -236,7 +236,7 @@ main {
 .check-row > :last-child { justify-self: end; }
 .check-row > .text-button { padding-inline-end: var(--action-inset); }
 #driver-feedback { margin-top: 8px; }
-#adb-dialog {
+dialog {
     width: min(460px, calc(100% - 40px));
     padding: 22px;
     border: 1px solid var(--outline);
@@ -244,10 +244,10 @@ main {
     background: var(--surface-low);
     color: var(--on-surface);
 }
-#adb-dialog::backdrop { background: #0007; }
-#adb-dialog > :not(:first-child) { margin-top: 12px; }
-#adb-dialog .adb-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-#adb-dialog form { display: flex; justify-content: flex-end; }
+dialog::backdrop { background: #0007; }
+dialog > :not(:first-child) { margin-top: 12px; }
+dialog .adb-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+dialog form { display: flex; justify-content: flex-end; }
 #adb-progress:empty { display: none; }
 #btn-refresh-devices, #btn-refresh-displays { min-inline-size: 84px; }
 .check-result { display: flex; align-items: center; gap: 7px; min-width: 0; overflow-wrap: anywhere; color: var(--muted); }
@@ -537,3 +537,48 @@ summary { cursor: pointer; font-weight: 650; }
     .page:not([hidden]) { animation: none; }
     .page-navigation button { transition: none; }
 }
+
+.inline-actions, .log-actions { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; }
+.diagnostic-files-heading, #issue-banner { flex-wrap: wrap; }
+.report-actions .outlined-button { padding-inline: 12px; }
+#issue-banner { display: flex; align-items: center; justify-content: space-between; gap: 2px 12px;
+    background: color-mix(in srgb, var(--error) 7%, var(--surface));
+    border-inline-start: 3px solid var(--error); border-radius: 8px; padding: 6px 12px; margin-top: 9px; font-size: 13px; }
+#issue-text { flex: 1 1 240px; overflow-wrap: anywhere; }
+#issue-banner .inline-actions { margin-inline-start: auto; }
+.info-lines { margin: 0; border-block: 1px solid var(--outline); padding-block: 6px; }
+.info-lines div { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; padding-block: 6px; }
+.info-lines dt { color: var(--muted); }
+.info-lines dd { margin: 0; font-weight: 600; overflow-wrap: anywhere; text-align: end; }
+.info-lines dd[data-state="ok"] { color: var(--success); }
+.info-lines dd[data-state="failed"] { color: var(--warning); }
+#adb-meta { color: var(--primary); font-weight: 600; }
+#adb-location { font: 12px/1.45 var(--numbers); }
+#log-detail { white-space: pre-wrap; }
+dialog { max-height: 90vh; overflow: auto; }
+#page-connect .check-row { min-height: 37px; padding-block: 2px; }
+.check-row > .text-button { text-align: end; }
+/* Six full-width characters and eleven Latin monospace glyphs share one measure. */
+:root:lang(zh) .check-row > span:first-child {
+    inline-size: 6.6em;
+    white-space: nowrap;
+    text-align-last: justify;
+}
+:root:lang(zh) .check-row:has(#val-apk) > span:first-child { word-spacing: -.2em; }
+:root:lang(zh) .check-row > .text-button:not(#btn-status-adb) {
+    letter-spacing: .1333em;
+    padding-inline-end: calc(var(--action-inset) - .1333em);
+}
+@container content (max-width: 625px) {
+    .report-actions { gap: 3px 6px; }
+    .report-actions button { font-size: 12px; padding-inline: 7px; }
+    :root:lang(en) .check-row { grid-template-columns: 1fr 1fr minmax(94px,.85fr); }
+    .check-row > .text-button { white-space: normal; }
+}
+
+dialog .inline-actions form { margin-inline-start: auto; }
+/* Align text with the panel edges without clipping the hover surface. */
+dialog .inline-actions .text-button { padding-inline: 11px; }
+dialog .inline-actions > .text-button:first-child { margin-inline-start: -11px; }
+dialog .inline-actions form .text-button { margin-inline-end: -11px; }
+#app-tip:empty { display: none; }

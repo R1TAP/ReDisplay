@@ -46,7 +46,23 @@ final class WaitingView extends View {
         setStatus(R.string.waiting);
     }
 
+    private Drawable problem;
+
+    void setProblem(int hint) {
+        setStatus(R.string.connection_failed);
+        int art = hint == R.string.host_driver ? R.drawable.status_host_driver :
+            hint == R.string.host_display ? R.drawable.status_host_display :
+            hint == R.string.host_encoder ? R.drawable.status_host_encoder :
+            hint == R.string.host_decoder ? R.drawable.status_host_decoder : R.drawable.status_host_problem;
+        problem = getContext().getDrawable(art);
+        setContentDescription("ReDisplay. " + getResources().getString(R.string.connection_failed)
+            + ". " + getResources().getString(hint));
+        layoutArt(getWidth(), getHeight());
+        invalidate();
+    }
+
     void setStatus(int text) {
+        problem = null;
         error = text != R.string.waiting;
         int drawable = !error ? R.drawable.status_waiting :
                 text == R.string.disconnected ? R.drawable.status_disconnected : R.drawable.status_connection_failed;
@@ -90,6 +106,14 @@ final class WaitingView extends View {
         int mh = Math.round(mw * (float) message.getIntrinsicHeight() / message.getIntrinsicWidth());
         int mx = (w - mw) / 2, my = Math.round(h * .922f - em * .71f - mh / 2f);
         message.setBounds(mx, my, mx + mw, my + mh);
+        if (problem != null) {
+            // Preserve the original status artwork and baseline, even in portrait.
+            int pw = Math.min(Math.round(w * .86f), Math.round(em * .8f * problem.getIntrinsicWidth() /
+                (100 * getResources().getDisplayMetrics().density)));
+            int ph = Math.round(pw * (float) problem.getIntrinsicHeight() / problem.getIntrinsicWidth());
+            int px = (w - pw) / 2, py = Math.round(my + mh + em * .56f);
+            problem.setBounds(px, py, px + pw, py + ph);
+        }
     }
 
     private void dot(Canvas canvas, float top, float ms) {
@@ -104,6 +128,7 @@ final class WaitingView extends View {
     @Override protected void onDraw(Canvas canvas) {
         mark.draw(canvas);
         message.draw(canvas);
+        if (problem != null) problem.draw(canvas);
         canvas.save();
         canvas.translate(mark.getBounds().left, mark.getBounds().top);
         canvas.scale(mark.getBounds().width() / 5884f, mark.getBounds().height() / 935f);

@@ -18,6 +18,8 @@ public:
 
     std::vector<AdbDevice> GetDevices();
     int SetupPortForward(const std::string& serial, int hostPort, const std::string& endpoint);
+    std::string forwardError;
+    void ReportFailure(const std::string& serial, const std::string& endpoint, const std::string& code);
     void RemovePortForward(const std::string& serial, int hostPort);
     bool LaunchClientApp(const std::string& serial, const std::string& endpoint, const std::string& key, int saverSeconds, bool forceStop = false);
 

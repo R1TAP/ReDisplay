@@ -14,6 +14,8 @@ public:
     NvEncoderD3D11();
     ~NvEncoderD3D11();
 
+    const char* failure = "ENC_INIT";
+    static unsigned MaxApi();
     bool Initialize(ID3D11Device* pDevice, int width, int height, int fps, int bitrateMbps, std::string_view profile);
     bool EncodeFrame(ID3D11Texture2D* pTexture, bool forceIdr, std::vector<uint8_t>& outBitstream, bool& isKeyframe);
     bool SetBitrate(int mbps);

@@ -57,7 +57,7 @@ async function validateAdb(exe) {
 
 async function installPlatformTools(target) {
     const existing = path.join(target, 'adb.exe');
-    if (await validateAdb(existing)) return existing;
+    // An explicit download also updates an already functional managed copy.
 
     const parent = path.dirname(target);
     await fs.promises.mkdir(parent, { recursive: true });
@@ -85,6 +85,13 @@ async function installPlatformTools(target) {
         try {
             await fs.promises.rename(target, backup);
         } catch (error) {
+            // A running Windows ADB server may hold the old directory open.
+            // Install side by side without stopping a server shared with other apps.
+            if (['EPERM', 'EBUSY', 'EACCES'].includes(error.code)) {
+                const side = path.join(parent, 'platform-tools-' + Date.now());
+                await fs.promises.rename(extracted, side);
+                return path.join(side, 'adb.exe');
+            }
             if (error.code !== 'ENOENT') throw error;
         }
         try {
@@ -135,10 +142,11 @@ async function installApk(runAdb, serial, apk) {
 }
 
 async function sleepIfStreaming(runAdb, config, status) {
-    if (status !== 'streaming' || config?.sleepTablet !== true || !config.serial) return;
+    if (status !== 'streaming' || config?.sleepTablet !== true || !config.serial) return false;
     // Check focus and sleep in a single device shell during the short suspend window.
     const command = "dumpsys window | grep -F 'mCurrentFocus=' | grep -Fq ' com.redisplay.client.v120demo/com.redisplay.client.MainActivity}' && input keyevent KEYCODE_SLEEP";
     await runAdb(config.serial, ['shell', command], 1500);
+    return true;
 }
 
 module.exports = { installApk, sleepIfStreaming, findAdb, resolveAdbFolder, validateAdb, installPlatformTools, platformToolsPage };

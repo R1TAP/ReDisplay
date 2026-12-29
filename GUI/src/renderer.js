@@ -15,6 +15,7 @@
         if (swatches.some(button => button.dataset.palette === saved?.palette)) preferences.palette = saved.palette;
         preferences.saver = saved?.saver === true;
         preferences.sleepTablet = saved?.sleepTablet === true;
+        preferences.reconnect = saved?.reconnect !== false;
         if ([15, 30, 60, 180, 300, 600].includes(saved?.saverDelay)) preferences.saverDelay = saved.saverDelay;
         preferences.disconnectVirtualDisplay = saved?.disconnectVirtualDisplay === true;
     } catch {
@@ -69,6 +70,7 @@
         }
         controls.fps.setAttribute('aria-valuetext', t('每秒 {fps} 帧', { fps: rates[Number(controls.fps.value)] }));
         api.setLanguage(preferences.language);
+        if (currentIssue) showIssue(currentIssue.code, currentIssue.message);
     }
 
     function savePreferences() {
@@ -156,7 +158,107 @@
     let presentationReceived = false;
     let availableReport = false;
     let exporting = false;
-    let liveMbps;
+    let liveMbps, apkInfo, currentIssue, copying = false;
+    const explain = code => window.ReDisplayIssues.explain(code, preferences.language);
+    const actions = {
+        nvidia: ['更新驱动', () => api.openNvidia()],
+        adb: ['设置 ADB', () => openAdbSetup()],
+        app: ['管理应用', () => openApp()],
+        refresh: ['刷新设备', () => loadDevices()],
+        display: ['显示设置', () => api.openDisplaySettings()],
+        connect: ['连接检查', () => showPage('connect')],
+        picture: ['画面设置', () => showPage('picture')],
+        codec: ['编码设置', () => openCodec()],
+        copy: ['复制诊断信息', () => diagnostics('copy')]
+    };
+    function showIssue(code, message) {
+        const issue = explain(code);
+        currentIssue = { code, message, action: issue.action };
+        $('stream-feedback').hidden = true;
+        $('issue-banner').hidden = false;
+        setText('issue-text', code ? issue.message : message || issue.message);
+        showText('issue-action', actions[issue.action][0]);
+    }
+    $('issue-action').onclick = () => actions[currentIssue.action][1]();
+    $('issue-details').onclick = () => {
+        showPage('diagnostics');
+        $('log-drawer').open = true;
+        setDetailed(true);
+        $('log-drawer').scrollIntoView({ block: 'end' });
+    };
+    async function refreshCodec() {
+        $('codec-refresh').disabled = true;
+        const info = await api.getCodec().catch(() => ({ issue: 'UNKNOWN' }));
+        $('codec-refresh').disabled = false;
+        const text = info.issue === 'ENC_VERSION' ? 'NVENC · 驱动过低' : info.issue ? 'NVENC · 待检查' : 'NVENC';
+        setHealth('codec', info.issue ? 'warning' : 'ready', text, true);
+        setText('codec-name', 'NVIDIA NVENC');
+        setText('codec-format', 'H.264 / AVC');
+        setText('codec-api', info.max || '—');
+        setText('codec-required', info.required || '—');
+        if (info.issue && info.issue !== 'UNKNOWN') setText('codec-tip', explain(info.issue).message);
+        else setText('codec-tip', t(info.issue ? '无法读取驱动接口版本。' : '驱动接口符合要求，实际编码能力将在启动串流时验证。'));
+        if (currentIssue?.code === 'ENC_VERSION' && !info.issue) showFeedback('');
+    }
+    function openCodec() {
+        $('codec-dialog').showModal();
+        void refreshCodec();
+    }
+    $('btn-status-codec').onclick = openCodec;
+    $('codec-refresh').onclick = refreshCodec;
+    $('codec-link').onclick = () => api.openNvidia();
+    function openApp() {
+        const state = apkInfo;
+        if (!state || state.serial !== controls.device.value) return showPage('connect');
+        setText('app-os', state.release ? 'Android ' + state.release : '—');
+        setText('app-installed', state.version || t('未安装'));
+        setText('app-bundled', $('app-version').textContent.replace(/^v/, ''));
+        const issue = state.sdk > 0 && state.sdk < 26 ? 'ANDROID_OLD' : state.newer ? 'APP_NEWER' : null;
+        setText('app-tip', issue ? explain(issue).message : serviceActive ? t('请先停止串流。') : '');
+        showText('install-app', state.update ? '更新应用' : state.installed ? '重新安装' : '安装应用');
+        $('install-app').disabled = Boolean(issue || serviceActive || stopping);
+        $('app-dialog').showModal();
+    }
+    function setDetailed(detail) {
+        $('log-detail').hidden = !detail;
+        $('log-console').hidden = detail;
+        $('toggle-detail').setAttribute('aria-pressed', String(detail));
+        showText('toggle-detail', detail ? '简要日志' : '详细日志');
+        const pane = $(detail ? 'log-detail' : 'log-console');
+        pane.scrollTop = pane.scrollHeight;
+    }
+    $('toggle-detail').onclick = () => setDetailed($('log-detail').hidden);
+    $('log-drawer').ontoggle = () => { if (!$('log-drawer').open) setDetailed(false); };
+    async function diagnostics(mode) {
+        if (copying) return;
+        copying = true;
+        const btn = $('issue-action');
+        const fromBanner = currentIssue?.action === 'copy' && !$('issue-banner').hidden;
+        const original = currentIssue;
+        const buttons = [$('save-diagnostics'), $('copy-diagnostics')];
+        for (const b of buttons) b.disabled = true;
+        if (fromBanner) showText(btn.id, '正在收集…');
+        renderReport('正在收集…');
+        let message = '';
+        try {
+            const log = [...$('log-console').children].map(line => line.textContent);
+            const result = await api.diagnostics(mode, controls.device.value, log);
+            if (!result.canceled) message = mode === 'copy' ? '诊断信息已复制' : '诊断报告已保存';
+            renderReport(message, {}, 'success');
+        } catch (error) {
+            message = '导出失败';
+            renderReport('导出失败 · {error}', { error: error.message }, 'error');
+        } finally {
+            copying = false;
+            for (const b of buttons) b.disabled = false;
+            if (fromBanner && original === currentIssue) {
+                showText(btn.id, message || '复制诊断信息');
+                setTimeout(() => { if (original === currentIssue) showText(btn.id, '复制诊断信息'); }, 2500);
+            }
+        }
+    }
+    $('copy-diagnostics').onclick = () => diagnostics('copy');
+    $('save-diagnostics').onclick = () => diagnostics('file');
 
     function showPage(page) {
         const [title, description] = pages[page];
@@ -175,12 +277,22 @@
         button.addEventListener('click', () => showPage(button.dataset.page));
     });
 
+    function appendDetail(text) {
+        const pane = $('log-detail');
+        const row = document.createElement('div');
+        row.textContent = text;
+        pane.append(row);
+        if (pane.childElementCount > 450) pane.firstElementChild.remove();
+        pane.scrollTop = pane.scrollHeight;
+    }
+
     function appendLog(message, level = 'info') {
         const console = $('log-console');
         const line = document.createElement('div');
         line.className = `log-${level}`;
         line.textContent = `[${new Date().toLocaleTimeString()}] ${message}`;
         console.append(line);
+        appendDetail(line.textContent);
         if (console.childElementCount > 300) console.firstElementChild.remove();
         console.scrollTop = console.scrollHeight;
     }
@@ -198,7 +310,13 @@
     function setHealth(key, state, message, showAction = false, values) {
         $(`dot-${key}`).dataset.state = state;
         showText(`val-${key}`, message, values);
-        $(`btn-status-${key}`).hidden = !showAction;
+        if (key === 'apk') {
+            const btn = $('btn-status-apk');
+            btn.hidden = false;
+            btn.disabled = !apkInfo || serviceActive || stopping || !controls.device.value;
+            showText(btn.id, !apkInfo || apkInfo.installed && !apkInfo.update || apkInfo.newer || apkInfo.sdk < 26
+                ? '管理应用' : apkInfo.update ? '更新应用' : '安装应用');
+        } else $('btn-status-' + key).hidden = !showAction;
     }
 
     function deviceLabel(device) {
@@ -206,9 +324,11 @@
     }
 
     async function inspectDevice(serial) {
+        apkInfo = null;
         const id = ++deviceProbe;
         const isCurrent = () => id === deviceProbe && controls.device.value === serial;
         const device = devices.find(candidate => candidate.serial === serial);
+        if (!serviceActive && !inputChangePending) controls.input.checked = device?.savedInput === true;
         setHealth('apk', '', serial && !device?.waiting ? '检查中…' : '等待设备');
         renderUsbResult();
         showText('device-hint', device?.waiting ? '设备离线，正在等待重连。' :
@@ -221,9 +341,10 @@
         const [apk, specs] = await Promise.allSettled([api.checkClientInstalled(serial), api.detectDeviceSpecs(serial)]);
         if (!isCurrent()) return;
         if (apk.status === 'fulfilled' && !apk.value.error) {
-            showText('btn-status-apk', apk.value.update ? '更新' : '安装');
-            if (apk.value.update) setHealth('apk', 'warning', '版本不匹配', true);
-            else if (apk.value.installed) setHealth('apk', 'ready', '已就绪');
+            apkInfo = { ...apk.value, serial };
+            if (apkInfo.sdk > 0 && apkInfo.sdk < 26) setHealth('apk','warning','需要 Android 8.0+');
+            else if (apk.value.update) setHealth('apk', 'warning', '版本不匹配', true);
+            else if (apk.value.installed) setHealth('apk', 'ready', '已就绪 · {version}', true, apkInfo);
             else setHealth('apk', 'warning', '未安装', true);
         } else {
             setHealth('apk', 'warning', '检查失败', true);
@@ -301,6 +422,7 @@
             refresh.disabled = false;
             showText(refresh.id, '刷新');
             renderAdbStatus();
+            renderPendingSettings();
             renderAutoConnect();
             if (refreshDevicesAgain) {
                 refreshDevicesAgain = false;
@@ -332,6 +454,23 @@
     function openAdbSetup() {
         renderAdbStatus();
         if (!$('adb-dialog').open) $('adb-dialog').showModal();
+        showText('btn-adb-download', adbPath ? '更新 ADB' : '同意并下载');
+        showText('adb-meta', '检查中…');
+        const status = (id, state) => {
+            $(id).dataset.state = state;
+            showText(id, ({ ok:'正常', failed:'异常', pending:'检查中…', none:'待检测', waiting:'等待设备' })[state]);
+        };
+        const serial = controls.device.value;
+        const usb = speedResults.get(serial);
+        const authorized = serial && devices.some(d => d.serial === serial && !d.waiting);
+        status('adb-auth', authorized ? 'ok' : 'waiting');
+        status('adb-transfer', usb?.busy ? 'pending' : usb?.error ? 'failed' : usb?.speedMbps ? 'ok' : 'none');
+        status('adb-forward', 'none');
+        api.adbInfo().then(info => {
+            const origin = { managed: '由 ReDisplay 管理', selected: '手动选择', system: '自动发现', missing: '未找到 ADB' };
+            setText('adb-meta', (info.version ? info.version + '  ·  ' : '') + t(origin[info.source]));
+            if (authorized && info.lastForward?.serial === serial) status('adb-forward', info.lastForward.state);
+        });
     }
 
     async function configureAdb(download) {
@@ -349,6 +488,7 @@
             adbPath = result.path;
             await loadDevices();
             $('adb-dialog').close();
+            if (currentIssue?.code?.startsWith('ADB_')) showFeedback('');
             showText(progress.id, '');
         } catch (error) {
             progress.classList.add('warning');
@@ -377,7 +517,7 @@
         const serial = controls.device.value;
         const result = speedResults.get(serial);
         const busy = result?.busy === true;
-        const measured = Number.isFinite(result?.speedMbps);
+        const measured = !result?.error && Number.isFinite(result?.speedMbps);
         const failed = Boolean(result?.error && !busy);
         $('dot-usb').dataset.state = busy || failed ? 'warning' : measured ? 'ready' : '';
         showText('stat-usb-desc', !serial ? '等待设备' : busy ? '测速中…'
@@ -422,26 +562,33 @@
     $('btn-open-usb').addEventListener('click', testUsbSpeed);
     $('btn-test-usb').addEventListener('click', testUsbSpeed);
 
-    $('btn-status-apk').addEventListener('click', async () => {
+    $('btn-status-apk').onclick = () => {
+        if (apkInfo && !apkInfo.newer && !(apkInfo.sdk > 0 && apkInfo.sdk < 26) &&
+            (!apkInfo.installed || apkInfo.update)) void installApp();
+        else openApp();
+    };
+    $('install-app').onclick = () => {
+        $('app-dialog').close();
+        void installApp();
+    };
+    async function installApp() {
         const serial = controls.device.value;
-        if (!serial) return;
-        const button = $('btn-status-apk');
-        button.disabled = true;
+        if (!serial || serviceActive || stopping || serial !== apkInfo?.serial) return;
+        apkInfo = null;
         setHealth('apk', 'warning', '正在安装…', true);
-        showText(button.id, '正在安装…');
         try {
             const result = await api.installClientApk(serial);
-            if (!result.success) throw new Error(result.error);
-            if (controls.device.value === serial) setHealth('apk', 'ready', '已就绪');
-            appendLog(t('Android 应用已安装。'));
-        } catch (error) {
-            if (controls.device.value === serial) setHealth('apk', 'warning', '安装失败 · {error}', true, { error: error.message });
-            appendLog(t('安装 Android 应用失败 · {error}', { error: error.message }), 'error');
+            if (!result.success) {
+                if (controls.device.value === serial) showIssue(result.issue, result.error);
+                appendLog(result.error, 'error');
+            } else {
+                appendLog(t('Android 应用已安装。'));
+                if (currentIssue?.code?.startsWith('APP_')) showFeedback('');
+            }
         } finally {
-            button.disabled = false;
-            showText(button.id, '重试安装');
+            if (controls.device.value === serial) void inspectDevice(serial);
         }
-    });
+    }
 
     function displayKey(display) {
         return display.selectionKey || display.name;
@@ -526,9 +673,9 @@
         const online = serial && devices.some(device => device.serial === serial && !device.waiting);
         setHealth('driver', started ? 'ready' : 'warning',
             started ? version ? '已启用 · {version}' : '已启用' : present ? '驱动存在，未启动' : '未启用',
-            !started || Boolean(online) || driverBusy, driverInfo);
+            true, driverInfo);
         showText(button.id, driverBusy ? '正在配置…' : started ? '适配设备' : '安装');
-        button.disabled = driverBusy || serviceActive || stopping;
+        button.disabled = driverBusy || serviceActive || stopping || (started && !online);
     }
 
     $('btn-status-driver').addEventListener('click', async () => {
@@ -792,7 +939,10 @@
         }
         if (config.sleepTablet !== undefined) controls.sleepTablet.checked = config.sleepTablet;
         if (config.saverSeconds !== undefined || config.sleepTablet !== undefined) saveProtection();
-        if (config.autoReconnect !== undefined) controls.reconnect.checked = config.autoReconnect;
+        if (config.autoReconnect !== undefined) {
+            controls.reconnect.checked = preferences.reconnect = config.autoReconnect;
+            savePreferences();
+        }
         if (config.input !== undefined) controls.input.checked = config.input;
         if (config.trace !== undefined) controls.trace.checked = config.trace;
         if (config.width && config.height) setResolution(config.width, config.height);
@@ -836,10 +986,20 @@
             settingsChanged();
         });
     }
-    controls.reconnect.addEventListener('change', settingsChanged);
+    controls.reconnect.checked = preferences.reconnect !== false;
+    controls.reconnect.addEventListener('change', () => {
+        preferences.reconnect = controls.reconnect.checked;
+        savePreferences();
+        settingsChanged();
+    });
     controls.trace.addEventListener('change', settingsChanged);
     controls.input.addEventListener('change', async () => {
         if (!serviceActive) {
+            const device = devices.find(d => d.serial === controls.device.value);
+            if (device) {
+                device.savedInput = controls.input.checked;
+                api.rememberInput(device.serial, device.savedInput);
+            }
             settingsChanged();
             return;
         }
@@ -882,6 +1042,8 @@
     }
 
     function showFeedback(message, values, kind = '') {
+        currentIssue = null;
+        $('issue-banner').hidden = true;
         $('stream-feedback').hidden = !message;
         $('stream-feedback').className = 'stream-feedback ' + kind;
         showText('stream-feedback', message, values);
@@ -898,7 +1060,7 @@
             Object.keys(draft).some(key => key !== 'display' && key !== 'disconnectVirtualDisplay' && key !== 'input' && draft[key] !== savedConfig[key]);
         $('draft-banner').hidden = !pending;
         $('btn-apply-settings').disabled = inputChangePending;
-        controls.input.disabled = inputChangePending || applying || Boolean(preview) || stopping ||
+        controls.input.disabled = (!serviceActive && !controls.device.value) || inputChangePending || applying || Boolean(preview) || stopping ||
             (serviceActive && !activeMode);
         if (pending) showText('draft-description', bitrateOnly(draft)
             ? '此次仅调整码率，画面将持续播放。' : '更改将在串流重新连接后生效。');
@@ -907,6 +1069,7 @@
                 ((control === controls.fps || control.parentElement?.parentElement?.id === 'fps-ticks') &&
                     (!captureSource() || rates.length < 2));
         }
+        $('btn-status-apk').disabled = !apkInfo || serviceActive || stopping;
         renderPresentation();
         renderDriverAction();
         renderAdbStatus();
@@ -1072,17 +1235,15 @@
         renderPendingSettings();
         try {
             const result = await api.startStream(savedConfig);
-            if (!result.success && !result.cancelled) throw new Error(result.error);
+            if (!result.success && !result.cancelled) throw Object.assign(new Error(result.error), { issue: result.issue });
         } catch (error) {
             if (stopping) return;
             serviceActive = false;
             applying = false;
             setStatus('error', '启动失败', error.message);
-            showFeedback('启动失败 · {error}', { error: error.message }, 'error');
+            showIssue(error.issue, error.message);
             renderPendingSettings();
             appendLog(t('启动失败 · {error}', { error: error.message }), 'error');
-            showPage('diagnostics');
-            $('log-drawer').open = true;
         }
     }
 
@@ -1208,12 +1369,17 @@
     };
 
     api.onStreamEvent(data => {
+        if (data.type === 'detail') return appendDetail(data.line);
+        if (data.type === 'input-save-failed') {
+            showFeedback('未能保存触控偏好，重启后请检查开关。', {}, 'warning');
+            return;
+        }
         if (data.type === 'auto-start') {
             activeSerial = data.serial;
             serviceActive = applying = true;
             const previous = controls.device.value;
             const selectable = devices.some(device => device.serial === data.serial);
-            applySettings({ displayName: '', serial: selectable ? data.serial : undefined });
+            applySettings({ displayName: '', serial: selectable ? data.serial : undefined, input: data.config.input });
             if (controls.device.value !== previous) void inspectDevice(data.serial);
             showFeedback('');
             setStatus('connecting', '正在自动连接');
@@ -1227,6 +1393,8 @@
             updateStats(data);
         } else if (data.type === 'input_result' && data.success && activeMode?.session === data.session) {
             activeMode.input = controls.input.checked = data.input;
+            const device = devices.find(d => d.serial === activeSerial);
+            if (device) device.savedInput = data.input;
             if (savedConfig) savedConfig.input = data.input;
             renderPendingSettings();
         } else if (data.type === 'bitrate_result' && data.success && activeMode?.session === data.session) {
@@ -1305,14 +1473,18 @@
                     const reconnecting = data.status === 'disconnected' || data.status === 'waiting_device' && Boolean(activeSerial);
                     setStatus(reconnecting ? 'reconnecting' : 'connecting', message, data.message || message);
                 }
-                appendLog(data.message || t(message));
+                appendLog(t(message));
             } else if (data.status === 'mode_warning' || data.status === 'error') {
-                appendLog(data.message, data.status === 'error' ? 'error' : 'warn');
+                const hint = data.status === 'error' ? explain(data.code).message
+                    : t(/restore/.test(data.message) ? '未能恢复原显示模式，请检查显示设置。'
+                        : /connect|disconnect/.test(data.message) ? '虚拟屏状态未能切换，请检查显示设置。'
+                        : '未能切换显示模式，将使用当前模式。');
+                appendLog(hint, data.status === 'error' ? 'error' : 'warn');
                 if (data.status === 'error' && !stopping) {
                     setStatus('error', '连接遇到问题', data.message);
-                    showFeedback('连接遇到问题 · {error}', { error: data.message }, 'error');
+                    showIssue(data.code, hint);
                 } else if (!stopping) {
-                    showFeedback('显示模式提示 · {message}', { message: data.message }, 'warning');
+                    if (!currentIssue) showFeedback('显示模式提示 · {message}', { message: hint }, 'warning');
                 }
             }
         }
@@ -1332,10 +1504,8 @@
         renderPendingSettings();
         if (status.status === 'error') {
             setStatus('error', '串流异常退出', status.message);
-            showFeedback(status.message ? '串流异常退出 · {error}' : '串流异常退出。', { error: status.message }, 'error');
-            appendLog(status.message || t('串流异常退出。'), 'error');
-            showPage('diagnostics');
-            $('log-drawer').open = true;
+            if (!status.issue || currentIssue?.code !== status.issue) appendLog(status.message || t('串流异常退出。'), 'error');
+            showIssue(status.issue, status.message);
         } else {
             showFeedback('');
             setStatus('idle', '待机就绪');
@@ -1346,7 +1516,7 @@
     });
 
     api.onClientInstalled(serial => {
-        if (serial === controls.device.value) setHealth('apk', 'ready', '已就绪');
+        if (serial === controls.device.value) void inspectDevice(serial);
     });
     api.onTrayAction(data => {
         if (data?.action === 'start') startStream();
@@ -1361,7 +1531,11 @@
     $('btn-minimize').addEventListener('click', () => api.minimizeWindow());
     $('btn-maximize').addEventListener('click', () => api.maximizeWindow());
     $('btn-close').addEventListener('click', () => api.closeWindow());
-    $('btn-clear-log').addEventListener('click', () => $('log-console').replaceChildren());
+    $('btn-clear-log').addEventListener('click', () => {
+        $('log-console').replaceChildren();
+        $('log-detail').replaceChildren();
+        api.clearDetails();
+    });
 
     function renderAutoConnect() {
         const toggle = $('switch-auto-connect');
@@ -1499,6 +1673,7 @@
     appendLog(t('控制中心已就绪。'));
     renderDisplay();
     loadDevices(true);
+    void refreshCodec();
     loadDisplays();
     void refreshAutomation();
     void api.getAppVersion().then(version => {
